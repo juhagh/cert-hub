@@ -431,7 +431,9 @@ public sealed class TlsProbe : ITlsProbe
                     ImmutableArray<DiagnosticFinding> findings =
                     [
                         .. connectionFindings, .. certificateFindings,
-                        new DiagnosticFinding("TLS_CONNECTION_FAILED", ex.Message)
+                        new DiagnosticFinding(
+                            "TLS_CONNECTION_FAILED",
+                            TlsExceptionFormatter.Format(ex))
                     ];
                 
                     return CreateTlsReport(
