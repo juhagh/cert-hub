@@ -17,7 +17,7 @@ Current capabilities include:
 - Reports distinguishing DNS, TCP, TLS authentication and certificate-validation outcomes.
 - Server-certificate subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP SAN capture, including when validation rejects the certificate.
 - Hostname and certificate-chain validation findings with supporting platform error details.
-- TLS authentication failure messages containing exception types and inner-exception messages, limited to ten exceptions with an explicit truncation marker.
+- TLS authentication and connection failure messages containing exception types and inner-exception messages, limited to ten exceptions with an explicit truncation marker.
 - Structured platform-built server chain evidence: certificate summaries in leaf-to-root order, per-certificate status codes and overall chain status codes, preserved when validation rejects the server.
 - Dedicated `CERT_EXPIRED` and `CERT_NOT_YET_VALID` findings based on the server certificate dates and report evaluation time.
 - Connected IP address, TCP-stage duration and negotiated TLS protocol and cipher suite when authentication succeeds.

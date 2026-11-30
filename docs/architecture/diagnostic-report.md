@@ -170,9 +170,9 @@ Chain-status codes are retained in the structured overall and per-element collec
 A timeout does not prove that the server is down. Findings describe what was observed without asserting an unsupported
 cause.
 
-### TLS Authentication Exception Details
+### TLS Failure Exception Details
 
-The Infrastructure `TlsExceptionFormatter` formats the exception caught by the TLS authentication failure handler. It follows `InnerException` from outermost to innermost, using `TypeName: Message` entries joined with ` --> `. The stable finding code remains `TLS_AUTHENTICATION_FAILED`; only its explanatory message changes.
+The Infrastructure `TlsExceptionFormatter` formats exceptions caught by both the TLS-stage `AuthenticationException` and `IOException` handlers. It follows `InnerException` from outermost to innermost, using `TypeName: Message` entries joined with ` --> `. The stable finding codes remain `TLS_AUTHENTICATION_FAILED` and `TLS_CONNECTION_FAILED`, respectively; only their explanatory messages change.
 
 At most ten exception entries are included, counting the outer exception. When another exception remains, the formatter appends `[Further inner exceptions omitted]` as a final segment. The depth limit does not bound individual message lengths. The helper follows one inner-exception chain and does not flatten aggregate-exception branches.
 
@@ -180,7 +180,7 @@ No stack trace or other exception properties are appended. Original message text
 
 The helper is internal to Infrastructure; domain findings continue to contain strings rather than platform exception objects. Deterministic tests cover exact formatting and both sides of the depth boundary. A real no-overlap TLS test verifies the formatted exception-type prefix reaches the report.
 
-Caller cancellation retains precedence in the authentication-exception handler. Existing outcomes, certificate evidence, timeout behaviour and other exception handlers are unchanged by this formatting step.
+Caller cancellation retains precedence in both handlers through their existing cancellation checks. Existing outcomes, certificate evidence, timeout behaviour and DNS/TCP exception handling are unchanged by this formatting step. The existing formatter tests cover shared formatting behaviour, and the no-overlap test exercises the authentication-failure wiring. The connection-failure handler now reuses that formatter; this change adds no new controlled IOException-path test or manual connection-failure evidence.
 
 ## Timeout and Cancellation
 

@@ -140,9 +140,11 @@ A failed address attempt can produce a finding even when a later address connect
 
 Use finding codes for identification and messages for explanatory details. Platform error wording and chain-status details can vary. See the [diagnostic report design](../architecture/diagnostic-report.md) for the report model.
 
-### TLS authentication failure details
+<a id="tls-authentication-failure-details"></a>
 
-The stable finding code remains `TLS_AUTHENTICATION_FAILED`. Its message now records the caught `AuthenticationException` and its `InnerException` chain, from outermost to innermost. Each entry uses the exception's simple type name followed by its message, with entries joined by ` --> `.
+### TLS failure exception details
+
+The stable finding codes remain `TLS_AUTHENTICATION_FAILED` for the TLS-stage `AuthenticationException` handler and `TLS_CONNECTION_FAILED` for the TLS-stage `IOException` handler. Both messages record the caught exception and its `InnerException` chain, from outermost to innermost. Each entry uses the exception's simple type name followed by its message, with entries joined by ` --> `.
 
 Illustrative message built from constructed test exceptions:
 
@@ -158,7 +160,7 @@ The formatter adds no stack traces or other exception properties. It preserves t
 
 For example, a native error message alone does not establish that a specific TLS alert was received or prove the root cause. CertHub does not infer ALPN mismatch or other dedicated causes by parsing these strings.
 
-This format currently applies to `TLS_AUTHENTICATION_FAILED` findings created by the `AuthenticationException` handler. It does not change timeout, cancellation, DNS, TCP or `TLS_CONNECTION_FAILED` handling, or certificate-validation decisions.
+The same formatter applies to both TLS failure handlers. For example, a constructed connection failure can produce `IOException: TLS transport failed --> IOException: Connection closed`. This is an illustrative format, not a newly recorded platform response. The change preserves finding codes, outcomes, available certificate evidence, cancellation precedence and timeout behaviour. DNS and TCP findings are unchanged.
 
 ### Negotiated application protocol (ALPN)
 
