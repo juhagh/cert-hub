@@ -1,160 +1,173 @@
 # CertHub
 
-CertHub is a .NET 10 application for investigating TLS connectivity failures between services. It is motivated by operational troubleshooting challenges where certificate expiry, trust configuration and uncertainty about the certificate a service actually uses make failures difficult to diagnose.
+[![CI](https://github.com/juhagh/cert-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juhagh/cert-hub/actions/workflows/ci.yml)
+[![.NET](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet)](https://dotnet.microsoft.com)
+[![TLS](https://img.shields.io/badge/TLS-mTLS%20%C2%B7%20ALPN-0A7E8C)](docs/api/tls-diagnostics.md)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-The goal is to report what a connection attempt observed: which stages succeeded, where it failed, and what certificate and connection evidence remains available.
+A .NET 10 API for diagnosing TLS connection failures between services. Give it a hostname and port, and it reports exactly where the connection broke (DNS, TCP, TLS handshake or certificate validation) along with the certificate and chain evidence it collected on the way, even when the connection fails.
 
-## Current Status
+## Why I built it
 
-Active development. The server TLS probe is available through `POST /diagnostics/tls`, with request validation and an explicit hostname-and-port allowlist. This milestone is intended for controlled local targets.
+In 20 years of telecom integration and production support, a frequent occurrence of incidents I worked on was issues with certificates: an expired leaf, a missing intermediate, the wrong CA in a trust store, or a service presenting a different certificate than everyone assumed. The usual tools either fail with a one-line error or need a lot of manual `openssl` work to interpret. CertHub turns that investigation into a single structured report.
 
-Current capabilities include:
+## Key engineering decisions
 
-- DNS resolution and sequential TCP connection attempts across resolved addresses.
-- Server TLS authentication with enforced certificate validation using system trust or configured custom root CAs.
-- Optional operator-configured client PFX credentials for TLS client authentication, including passwordless PFX files.
-- Configured client-certificate subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP Subject Alternative Names (SANs), preserved in reports even when DNS, TCP or TLS fails.
-- Reports distinguishing DNS, TCP, TLS authentication and certificate-validation outcomes.
-- Server-certificate subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP SAN capture, including when validation rejects the certificate.
-- Hostname and certificate-chain validation findings with supporting platform error details.
-- TLS authentication and connection failure messages containing exception types and inner-exception messages, limited to ten exceptions with an explicit truncation marker.
-- Structured platform-built server chain evidence: certificate summaries in leaf-to-root order, per-certificate status codes and overall chain status codes, preserved when validation rejects the server.
-- Dedicated `CERT_EXPIRED` and `CERT_NOT_YET_VALID` findings based on the server certificate dates and report evaluation time.
-- Connected IP address, TCP-stage duration and negotiated TLS protocol and cipher suite when authentication succeeds.
-- Optional operator-configured ALPN offers and the negotiated application protocol, such as `h2` or `http/1.1`, after successful TLS authentication. The default offer list is empty.
-- A shared timeout across network diagnostic stages and propagation of caller cancellation. Client credential loading occurs before the timeout starts.
-- HTTP request validation, target-policy enforcement and readable enum values in JSON responses.
+- **Evidence survives failure.** The certificate, SANs and built chain are captured even when validation rejects the server, because the rejected certificate is usually the thing you need to see.
+- **Stage-by-stage outcomes.** DNS, TCP, TLS authentication and certificate validation each report `Passed`, `Failed` or `NotEvaluated`, with stable finding codes such as `CERT_EXPIRED`, `CERT_HOSTNAME_MISMATCH` and `CERT_CHAIN_INVALID`.
+- **Safe by default.** The API only probes targets on an explicit hostname-and-port allowlist (the base configuration allows none), never sends application data to the target, and always enforces certificate validation.
+- **Testable networking.** DNS resolution sits behind `IHostResolver`, so timeouts, empty results and failures are tested deterministically. TLS behaviour is tested against real loopback servers with temporary certificates.
+- **A reproducible lab.** A Docker lab with a generated CA recreates common failure scenarios (untrusted CA, hostname mismatch, expired certificate, mTLS, ALPN) so each finding can be demonstrated end to end.
 
-The probe sends no HTTP request or other application data to the target. Revocation checking and automatic downloads of missing issuer certificates are disabled for this milestone.
+## Quick start
 
-`CertificateValidation` describes the server certificate. `TlsAuthentication: Passed` means the client-side authentication operation completed; it does not confirm that the server accepted a client certificate or granted application access. A configured client credential may not be selected or sent. `configuredClientCertificate` identifies the successfully loaded credential; it provides no evidence of selection, presentation or remote acceptance. It is null when no client credential is configured.
-
-The server chain describes what the platform built under the configured trust policy; it can include locally available certificates and is not an exact record of certificates sent by the server. Empty chain or status arrays must be interpreted alongside the check outcomes.
-
-A diagnostic response can return HTTP `200` while reporting a failed target connection. The status indicates that a report was returned; the report's outcomes describe the target.
-
-## Build and Test
-
-Prerequisite: the .NET 10 SDK.
-
-Run from the repository root:
+Requires the .NET 10 SDK. The test suite runs real TCP/TLS connections against loopback servers and needs no Docker or trust-store changes:
 
 ```bash
 dotnet restore CertHub.slnx
 dotnet build CertHub.slnx --no-restore
-dotnet test tests/CertHub.Domain.Tests/CertHub.Domain.Tests.csproj
 dotnet test tests/CertHub.IntegrationTests/CertHub.IntegrationTests.csproj
 ```
 
-The Domain and integration suites cover:
+To run the API against a live target, follow the [TLS lab setup guide](lab/README.md), which generates the lab certificates, starts the Docker server and configures trust.
 
-- DNS resolution failure, empty address results, timeout reporting and caller cancellation during resolution.
-- TCP connection refusal and fallback to a second address while preserving the first connection failure finding.
-- Probe configuration, certificate validation and evidence preservation, custom-root trust, TLS timeouts and caller cancellation.
-- Certificate-validity rules before, within and at both boundaries of the validity window.
-- Rejection of expired and not-yet-valid server certificates issued by a trusted test CA, with certificate evidence and dedicated validity findings preserved.
-- Request validation, target policy and HTTP endpoint behaviour.
-- Client credential configuration, rejection of PFX files without a private key and incorrect PFX passwords.
-- Configured client metadata on successful authentication and DNS/TCP failures, preservation on server-certificate and remote client rejection, null evidence without a configured credential, and API serialization independently of the server certificate.
-- Built-chain certificate order and fingerprints on successful authentication, retained chain evidence and `NotTimeValid` statuses after expired-certificate rejection, empty chain evidence on DNS/TCP failure, and nested chain JSON serialization.
-- Multiple DNS, IPv4 and IPv6 SAN entries, empty arrays for absent entry types, preservation of DNS SAN evidence on hostname mismatch, and JSON serialization of DNS/IP arrays.
-- Exact exception formatting for single and nested failures, the ten-exception boundary and truncation, plus formatter wiring in a real TLS failure report.
-- ALPN configuration validation, successful `h2` negotiation, successful TLS without ALPN on either peer, TLS failure when offers do not overlap, and API serialization of the selected protocol.
-- Successful client authentication using protected and passwordless PFX files, confirmed by the server-observed client certificate fingerprint.
-- Server-side rejection of missing client credentials and of a presented client certificate issued by an untrusted CA.
+## Example report
 
-The mTLS tests use server-side observations to distinguish certificate presentation from successful authentication. These observations belong to the test harness; the production probe cannot infer remote acceptance from client-side completion alone.
+`POST /diagnostics/tls` with `{"hostname":"localhost","port":8443}`, against the lab server with system trust (the lab CA isn't trusted), trimmed:
 
-Tests use in-process API hosting, loopback servers, dynamically assigned ports and temporary certificates. Endpoint tests use a stub probe; connection tests exercise real TCP/TLS behaviour. Tests do not require Docker, externally hosted target services or changes to the machine's trust store.
+```json
+{
+  "hostname": "localhost",
+  "port": 8443,
+  "dnsResolution": "Passed",
+  "tcpConnection": "Passed",
+  "tlsAuthentication": "Failed",
+  "certificateValidation": "Failed",
+  "certificate": {
+    "subject": "CN=localhost",
+    "issuer": "CN=CertHub Lab Root CA",
+    "notAfter": "2027-01-05T04:38:12+00:00",
+    "sha256Fingerprint": "80E68459EEE4DC63E177B92F7F45FFA518B3FC9A6F99493FE3EACC29AA65C421",
+    "dnsNames": ["localhost"]
+  },
+  "serverChainStatusCodes": ["PartialChain"],
+  "trustContext": { "mode": "System" },
+  "findings": [
+    { "code": "TCP_CONNECTION_FAILED", "message": "::1 - ConnectionRefused: Connection refused" },
+    { "code": "CERT_CHAIN_INVALID", "message": "Chain validation failed under the configured policy. [PartialChain: ...]" },
+    { "code": "TLS_AUTHENTICATION_FAILED", "message": "The remote certificate was rejected by ..." }
+  ]
+}
+```
 
-Domain tests use fixed timestamps to verify certificate-validity rules, including acceptance at the exact `NotBefore` and `NotAfter` boundaries. Integration tests generate expired and not-yet-valid server certificates under a currently valid, trusted test CA. They verify `CERT_EXPIRED` or `CERT_NOT_YET_VALID` alongside the existing `CERT_CHAIN_INVALID` finding and its `NotTimeValid` platform detail. The domain evaluator uses the report's evaluation time and adds explanatory findings without changing TLS acceptance.
+The report shows that DNS and TCP were fine (IPv6 was refused, then IPv4 connected), and that the failure is a trust problem: the issuing CA isn't in the trust store. The API returns `200` whenever it produces a report; the outcomes describe the target. The full response format is in the [TLS diagnostics API guide](docs/api/tls-diagnostics.md).
 
-DNS failure, empty-result, timeout and cancellation tests use controlled implementations of `IHostResolver`, making those scenarios independent of local hosts entries, DNS caches and configured DNS servers. Production resolution uses `SystemHostResolver`, which delegates to the operating system. Other loopback connection tests continue to exercise system resolution for local addresses.
+## What it reports
 
-The address fallback test supplies IPv6 loopback (`::1`) before IPv4 loopback (`127.0.0.1`) and connects to an IPv4-only test server. It verifies that the first connection failure remains in the report after successful TCP and TLS authentication through the second address. This test requires IPv6 support.
+- **DNS:** resolved addresses, with failures, empty results and timeouts reported separately
+- **TCP:** sequential attempts across resolved addresses, the connected IP and connect duration, plus findings for addresses that failed first
+- **TLS:** negotiated protocol and cipher suite, and the ALPN result (`h2`, `http/1.1`) when the operator configures ALPN offers
+- **Server certificate:** subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP SANs
+- **Chain:** the platform-built chain from leaf to root, with per-certificate and overall status codes
+- **Validity:** dedicated `CERT_EXPIRED` and `CERT_NOT_YET_VALID` findings based on the evaluation time
+- **Client certificate (mTLS):** an optional operator-configured client PFX, with its details recorded in the report
+- **Errors:** TLS exception chains, capped at ten nested exceptions
 
-GitHub Actions restores, builds and runs both the Domain and integration suites in Release configuration on Ubuntu for pull requests targeting `main` and pushes to `main`.
+A single timeout covers all network stages, and caller cancellation is honoured throughout.
 
-## Run the API
+Two notes on interpreting reports. The chain is the one the platform built under the configured trust policy, so it can include locally available certificates rather than only what the server sent. With mTLS, `TlsAuthentication: Passed` means the handshake completed on the client side; the server's acceptance of the client certificate is shown by the target's response, not by the probe.
+
+## Architecture
+
+| Project | Responsibility |
+| --- | --- |
+| `CertHub.Domain` | Report types, outcomes, findings and certificate-validity rules |
+| `CertHub.Application` | Diagnostic request, use case and `ITlsProbe` interface |
+| `CertHub.Infrastructure` | DNS, TCP and TLS probing, certificate and chain evidence extraction |
+| `CertHub.Api` | HTTP endpoint, request validation, target allowlist and composition |
+
+More detail:
+
+- [Architecture overview](docs/architecture/overview.md)
+- [Diagnostic report design](docs/architecture/diagnostic-report.md)
+- [ADR 0001: application structure](docs/decisions/0001-application-structure.md)
+- [TLS diagnostics API guide](docs/api/tls-diagnostics.md): request rules, allowlist, custom-root trust, client PFX, ALPN and timeouts
+
+## Running the API
 
 ```bash
+dotnet dev-certs https --trust
 dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
 ```
 
-The current HTTPS launch profile uses `https://localhost:7297`. Trust the ASP.NET Core development certificate if needed with `dotnet dev-certs https --trust`.
-
-Development configuration permits the target `localhost:8443`; the base configuration denies all targets. With the lab running:
+The API listens on `https://localhost:7297`. In Development, the allowlist permits `localhost:8443`, the lab server:
 
 ```bash
-curl --silent --show-error --include \
-  https://localhost:7297/diagnostics/tls \
+curl --silent --show-error \
+  -X POST https://localhost:7297/diagnostics/tls \
   -H 'Content-Type: application/json' \
   -d '{"hostname":"localhost","port":8443}'
 ```
 
-The default probe uses system trust, so rejection of the locally issued lab certificate is expected unless its CA is trusted under the configured policy. Allowing a target and trusting its certificate are separate settings.
+By default the probe uses system trust, so the lab certificate is rejected until you configure the lab CA as a custom root. The [lab guide](lab/README.md) shows how. The allowlist and trust settings are configured separately.
 
-See the [TLS diagnostics API guide](docs/api/tls-diagnostics.md) for request rules, response examples, allowlist configuration, custom-root trust, client PFX configuration, ALPN offers and timeout behaviour.
+## TLS lab
 
-The API currently has no authentication or rate limiting. Its hostname-and-port allowlist does not restrict resolved IP addresses. Public deployment requires further access controls and network-target policy.
+The Docker lab runs a TLS server with certificates from a locally generated root CA. Certificates are generated by a .NET file-based tool (`lab/tools/GenerateCertificates.cs`) with no OpenSSL dependency, and private keys stay out of Git and the Docker build context.
 
-## TLS Lab
+| Scenario | What it demonstrates |
+| --- | --- |
+| [Valid server TLS](lab/scenarios/01-valid-server-tls.md) | A successful handshake against the lab CA |
+| [Untrusted CA](lab/scenarios/02-untrusted-ca.md) | Validation failure when the client doesn't trust the issuing CA |
+| [Hostname mismatch](lab/scenarios/03-hostname-mismatch.md) | A trusted certificate presented for the wrong hostname |
+| [Expired certificate and recovery](lab/scenarios/04-expired-server-certificate.md) | OpenSSL, curl and CertHub's `CERT_EXPIRED` report, then recovery after restoring the valid certificate |
+| [Mutual TLS](lab/scenarios/05-mutual-tls.md) | Missing, trusted and untrusted client certificates |
+| [ALPN negotiation](lab/scenarios/06-alpn-negotiation.md) | Protocol selection, no offer, and no shared protocol |
 
-Start with the [TLS lab setup guide](lab/README.md) for a fresh-clone walkthrough covering prerequisites, certificate generation, password prompts, Docker startup, API trust settings and cleanup. The .NET 10 file-based generator creates valid and expired server certificate bundles and client credentials with dates relative to generation time and refuses to overwrite existing output. It requires no OpenSSL or Bash for generation; macOS execution is verified, while Windows and Linux validation remain pending.
+Start with the [lab setup guide](lab/README.md).
 
-A separate Docker-based lab provides controlled scenarios for learning and investigating TLS behaviour:
+## Testing
 
-- [Valid server TLS](lab/scenarios/01-valid-server-tls.md)
-- [Untrusted certificate authority](lab/scenarios/02-untrusted-ca.md)
-- [Hostname mismatch](lab/scenarios/03-hostname-mismatch.md)
-- [Expired server certificate and recovery](lab/scenarios/04-expired-server-certificate.md)
-- [Mutual TLS: missing, trusted and untrusted client certificates](lab/scenarios/05-mutual-tls.md)
-- [ALPN negotiation: selection, no offer and no shared protocol](lab/scenarios/06-alpn-negotiation.md)
+The test suites cover:
 
-The lab uses a locally generated root CA and server certificate. Generated certificates, private keys and PFX files are excluded from Git and the Docker build context. The server certificate is mounted read-only at runtime, and its password is supplied through the `CERTHUB_LAB_PFX_PASSWORD` environment variable.
+- DNS failure, empty results, timeouts and cancellation, using a controlled `IHostResolver`
+- TCP refusal and fallback from IPv6 to IPv4, with the first failure kept in the report
+- Certificate validity at and around the `NotBefore` and `NotAfter` boundaries
+- Expired, not-yet-valid, untrusted and hostname-mismatched server certificates, issued by a test CA
+- Chain order, fingerprints and status codes, including after rejection
+- mTLS with protected and passwordless PFX files, verified by the server-observed client fingerprint, plus server rejection of missing and untrusted client certificates
+- ALPN negotiation, non-overlapping offers and TLS without ALPN
+- Request validation, the target allowlist and JSON serialization of the full report
 
-After following the setup guide to generate certificates and set `CERTHUB_LAB_PFX_PASSWORD`, start the valid server from the repository root:
+Integration tests host the API in process and use loopback servers on dynamic ports with temporary certificates. The IPv6 fallback test needs IPv6 support on the machine.
 
 ```bash
-docker compose -f lab/compose.yaml up --build -d
+dotnet test tests/CertHub.Domain.Tests/CertHub.Domain.Tests.csproj
+dotnet test tests/CertHub.IntegrationTests/CertHub.IntegrationTests.csproj
 ```
 
-The expired-certificate scenario uses `lab/compose.expired.yaml` alongside the base configuration to select a separate expired PFX without replacing the valid certificate. It records OpenSSL verification, curl rejection, the CertHub API's `CERT_EXPIRED` report and successful recovery after restoring the valid PFX under the same custom-root trust configuration. See the scenario guide for certificate generation, configuration, execution and cleanup commands.
+GitHub Actions builds the solution and the certificate generator, then runs both suites in Release on every push and pull request to `main`.
 
-The lab is separate from the integration-test servers. Both expired and not-yet-valid certificates are covered by integration tests. The optional mTLS lab requires a client certificate validated against an explicitly configured lab CA. Manual checks on macOS demonstrated rejection without a client certificate, acceptance with a trusted client certificate and rejection with a certificate issued by a different CA. See the mTLS scenario for commands and observed results.
+## Roadmap
 
-The CertHub probe can now load an optional client PFX and make it available during TLS authentication. It continues to validate the server certificate independently. Remote client-certificate acceptance is not established by the current report; see the API guide for configuration and reporting limits. A Docker lab scenario for not-yet-valid certificates remains planned.
+- Authentication, rate limiting and restrictions on resolved IP addresses, before any public deployment
+- A Docker lab scenario for not-yet-valid certificates (already covered by integration tests)
+- Richer client-certificate evidence for mTLS
+- Probe history, scheduled monitoring and expiry alerts
+- Azure deployment
 
-## Architecture
+Revocation checking and automatic download of missing issuer certificates are currently turned off.
 
-The solution separates diagnostic contracts, use-case orchestration and networking implementation:
+## Repository structure
 
-| Project | Responsibility |
-|---|---|
-| `CertHub.Domain` | Diagnostic report types, outcomes, findings and certificate-validity evaluation |
-| `CertHub.Application` | Diagnostic request, use case and TLS probe interface |
-| `CertHub.Infrastructure` | DNS, TCP, TLS probing and certificate evidence extraction |
-| `CertHub.Api` | HTTP endpoint, request validation, target policy and dependency composition |
+```text
+src/      Domain, Application, Infrastructure and API projects
+tests/    Domain and integration tests, with self-contained TLS test servers
+lab/      Docker lab server, certificate generator and scenario guides
+docs/     API guide, architecture notes and decision records
+```
 
-The product projects do not reference the lab server. Within Infrastructure, `TlsProbe` depends on `IHostResolver`; `SystemHostResolver` supplies real address resolution, while tests can substitute controlled results or failures.
+## License
 
-Design documentation:
-
-- [Architecture overview](docs/architecture/overview.md)
-- [Application structure decision](docs/decisions/0001-application-structure.md)
-- [Diagnostic report design](docs/architecture/diagnostic-report.md)
-- [TLS diagnostics API](docs/api/tls-diagnostics.md)
-
-## Next Steps
-
-- Improve diagnostic evidence and report presentation as further scenarios are added.
-- Define access controls and resolved-address restrictions before broader deployment.
-
-Later milestones include richer client-authentication evidence, persistent history, scheduled monitoring, expiry alerts and Azure deployment.
-
-## Repository Structure
-
-- `src/` — domain, application, infrastructure and API projects.
-- `tests/` — test projects and self-contained TLS test servers.
-- `lab/` — Docker lab server, certificate configuration and diagnostic scenarios.
-- `docs/` — API guides, architecture documentation and decision records.
+[MIT](LICENSE) — Copyright © 2026 Juha Anttila.
