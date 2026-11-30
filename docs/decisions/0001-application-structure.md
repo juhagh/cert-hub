@@ -4,20 +4,22 @@
 Accepted
 
 ## Context
-CertHub must perform real TLS handshakes and certificate inspections, but the diagnostic logic should remain testable without reproducing every possible network failure. The tool will eventually integrate storage, monitoring, and external systems, and these capabilities must be added without coupling the core diagnostic rules to specific technologies. A clear separation between TLS concepts, use‑case orchestration, and infrastructure details ensures that future changes in networking, persistence, or hosting can often be accommodated without changing the core diagnostic logic.
+CertHub must perform real TLS handshakes and certificate inspections, but the diagnostic logic should stay testable without reproducing every possible network failure. The tool will later add storage, monitoring and external integrations, and these must not couple the core diagnostic rules to specific technologies. Separating TLS concepts, use-case orchestration and infrastructure details lets networking, persistence or hosting change without changing the core diagnostic logic.
 
 ## Decision
-The application is structured into four layers with dependencies pointing inward:
-- Domain layer, a class library containing TLS diagnostic concepts, rules, and evaluation logic. It is completely independent of networking, storage, and ASP.NET. Domain layer does not depend on any other layer.
-- Application layer defines use cases and the probing interfaces required to perform TLS diagnostics. It orchestrates domain logic but does not implement technical details.
-- Api layer is the entry point and composition root. It wires together the Application and Infrastructure layers
-- Infrastructure layer implements the interfaces defined in the Application layer, including TLS probing, with persistence and notification implementations added in later milestones.
-- The Lab project is standalone TLS playground used to simulate handshake scenarios, certificate issues, and failure modes. It is part of the solution, but has no project references to or from other projects.
+The application is structured into four layers, with dependencies pointing inward:
+
+- **Domain:** a class library with the TLS diagnostic concepts, rules and evaluation logic. It depends on no other layer and has no knowledge of networking, storage or ASP.NET.
+- **Application:** defines the use cases and the probing interfaces needed to run TLS diagnostics. It orchestrates domain logic but doesn't implement technical details.
+- **Infrastructure:** implements the Application interfaces, starting with TLS probing. Persistence and notifications will be added here in later milestones.
+- **Api:** the entry point and composition root, wiring the Application and Infrastructure layers together.
+
+The lab server is a standalone TLS playground for simulating handshake scenarios, certificate problems and failure modes. It is part of the solution but has no project references to or from the other projects.
 
 ## Consequences
-- High testability: Domain and Application tests run without live network connections or infrastructure, enabling fast and deterministic unit tests.
-- Clear separation of concerns: TLS implementation details, storage engines, and monitoring systems remain outside the core diagnostic logic.
-- Extensibility: Alternative infrastructure implementations can be introduced behind Application interfaces, limiting changes to core logic. New capabilities may still require changes to application contracts and use cases.
-- Realistic validation still required: Integration tests remain necessary to verify handshake behaviour, certificate chains, and real‑world TLS edge cases.
-- Increased structural complexity: Multiple projects and boundaries introduce complexity in a small application, but they provide long‑term clarity and flexibility as the tool grows.
-- Abstraction discipline: Interfaces will be introduced at external boundaries where they support separation and testing, rather than for every class.
+- **Testability:** Domain and Application tests run without network connections or infrastructure, so they're fast and deterministic.
+- **Separation of concerns:** TLS implementation details, storage and monitoring stay outside the core diagnostic logic.
+- **Extensibility:** new infrastructure can be added behind Application interfaces with limited changes to core logic, though new capabilities may still need contract and use-case changes.
+- **Integration tests still needed:** real handshakes, certificate chains and TLS edge cases have to be verified against live connections.
+- **More structure:** several projects is more structure than a small application strictly needs. The trade-off is clarity as the tool grows.
+- **Interfaces where they earn their place:** interfaces are introduced at external boundaries for separation and testing, not for every class.

@@ -1,59 +1,49 @@
-# 04 Expired Server Certificate
+# 04 Expired server certificate
 
 ## Purpose
 
-Demonstrate rejection of an expired server certificate while preserving certificate evidence and identifying expiry as a diagnostic finding.
+Show an expired server certificate being rejected, with CertHub keeping the certificate details and identifying expiry as its own finding. Then fix it by restoring a valid certificate.
 
 ## Setup
 
-- Server: `CertHub.Lab.Server` runs in Docker, using the expired-certificate Compose override.
-- Clients: curl on the host machine and the CertHub API running on the host machine.
-- Target endpoint: `https://localhost:8443/`.
-- Certificate authority: the existing locally generated CertHub Lab Root CA.
-- Server certificate: a separate CA-issued certificate with `DNS:localhost` in its Subject Alternative Name, generated with a validity window from two days ago until one day ago.
-- Trust: curl receives the root CA's public certificate through `--cacert`; CertHub uses the same CA through custom-root trust. The lab CA is not added to the machine's system trust store. The separate ASP.NET Core development certificate is trusted for HTTPS requests to the API.
-- Authentication: server TLS only; no client certificate is requested.
+- **Server:** `CertHub.Lab.Server` in Docker at `https://localhost:8443`, using the expired-certificate override.
+- **Clients:** curl and the CertHub API, both on the host.
+- **Server certificate:** `localhost-expired.pfx`, issued by the lab CA with `DNS:localhost`, valid from two days before generation until one day before. The valid `localhost.pfx` is left untouched.
+- **Trust:** curl uses `--cacert`; CertHub uses custom-root trust with the same CA. The machine's trust store is unchanged.
+- **Authentication:** server only.
 
-The generator backdates the CA by seven days so the expired server certificate's validity window fits inside its lifetime. Run the scenario while the CA remains valid. The fixed October 2026 dates in the evidence section describe the original run; newly generated certificates use dates relative to generation time.
-
-The existing valid server certificate and `localhost.pfx` are preserved. This scenario uses `localhost-expired.cert.pem` and `localhost-expired.pfx` instead.
+The generator starts the CA's validity seven days before generation so the expired certificate's window falls inside it. Run the scenario while the CA is still valid.
 
 ## Expected result
 
-- The issuing lab CA is trusted and the server hostname matches `localhost`.
-- TCP connection succeeds.
-- curl rejects the expired certificate, exits with code `60` and sends no HTTP request to the target.
-- CertHub returns HTTP `200` with a diagnostic report: DNS and TCP pass; TLS authentication and certificate validation fail.
-- Findings include `CERT_EXPIRED`, `CERT_CHAIN_INVALID` and `TLS_AUTHENTICATION_FAILED`, with no `CERT_HOSTNAME_MISMATCH` or `CERT_NOT_YET_VALID` finding.
-- The report preserves certificate metadata, including an expiry date before `trustContext.evaluationTime`.
-
-HTTP `200` from CertHub means that it returned a diagnostic report, not that the target passed validation. CertHub sends no HTTP request to the target.
+- The CA is trusted and the hostname matches, so expiry is the only problem.
+- TCP connects.
+- curl rejects the certificate, sends no HTTP request and exits with code `60`.
+- CertHub returns a report with DNS and TCP `Passed`, and TLS authentication and certificate validation `Failed`.
+- Findings include `CERT_EXPIRED`, `CERT_CHAIN_INVALID` and `TLS_AUTHENTICATION_FAILED`, and no `CERT_HOSTNAME_MISMATCH` or `CERT_NOT_YET_VALID`.
+- The report keeps the certificate's details, with `notAfter` earlier than `trustContext.evaluationTime`.
 
 ## Run
 
-Run commands from the repository root unless stated otherwise.
+Run from the repository root.
 
-### 1. Prepare the generated certificate set
+### 1. Prepare the certificates
 
-Follow the [lab setup guide](../README.md) for prerequisites, password prompts and output handling. From a fresh clone, generate the certificate set from the repository root:
+If you haven't already, generate a set as described in the [lab setup guide](../README.md):
 
 ```bash
 dotnet run --file lab/tools/GenerateCertificates.cs -- lab/certificates/generated
 ```
 
-The script creates both `localhost.pfx` and `localhost-expired.pfx`, sharing the server key and hostname but using different validity windows. The tool applies one confirmed PFX password to both bundles. Supply that password through `CERTHUB_LAB_PFX_PASSWORD` as described in the setup guide. Its second confirmed password protects the standalone PEM keys, not the PFX bundles.
+This creates both `localhost.pfx` and `localhost-expired.pfx`, with the same key and hostname but different validity windows, and one PFX password for both. Set it as `CERTHUB_LAB_PFX_PASSWORD`. Reuse an existing set rather than regenerating.
 
-If a suitable generated set already exists, reuse it. Do not rerun the generator or overwrite the valid certificate merely to select the expired scenario. Keep generated material under the ignored directory and passwords out of recorded evidence.
-
-If OpenSSL is installed, inspect the expired certificate independently:
+Optionally, inspect and verify the expired certificate with OpenSSL:
 
 ```bash
 openssl x509 \
   -in lab/certificates/generated/localhost-expired.cert.pem \
   -noout -subject -issuer -dates -ext subjectAltName
 ```
-
-The C# generator checks PFX and encrypted-key round trips; these do not perform chain or hostname validation. With optional OpenSSL, verify expiry independently:
 
 ```bash
 openssl verify \
@@ -63,42 +53,30 @@ openssl verify \
   lab/certificates/generated/localhost-expired.cert.pem
 ```
 
-Expect a nonzero exit with `error 10 at 0 depth lookup: certificate has expired`.
+Expect a non-zero exit with `error 10 at 0 depth lookup: certificate has expired`.
 
-### 2. Select the expired-certificate override
+### 2. Apply the expired-certificate override
 
-The [`lab/compose.expired.yaml`](../compose.expired.yaml) override replaces the `tls-server` volume at `/certificates/localhost.pfx` with the source `./certificates/generated/localhost-expired.pfx`, using a read-only bind mount and `create_host_path: false`.
-
-The container certificate path stays unchanged. The override selects the expired PFX in place of the valid PFX.
-
-Validate the merged configuration without displaying the password:
+[`lab/compose.expired.yaml`](../compose.expired.yaml) mounts `./certificates/generated/localhost-expired.pfx` read-only at the container's usual `/certificates/localhost.pfx` path, with `create_host_path: false`. The server configuration doesn't change; only the certificate does.
 
 ```bash
 docker compose \
   -f lab/compose.yaml \
   -f lab/compose.expired.yaml \
   config --quiet
-```
 
-Start the lab with the override:
-
-```bash
 docker compose \
   -f lab/compose.yaml \
   -f lab/compose.expired.yaml \
   up --build -d
-```
 
-Inspect startup logs:
-
-```bash
 docker compose \
   -f lab/compose.yaml \
   -f lab/compose.expired.yaml \
   logs tls-server
 ```
 
-### 3. Verify rejection with curl
+### 3. Check with curl
 
 ```bash
 curl \
@@ -110,33 +88,29 @@ curl \
 echo $?
 ```
 
-Record the certificate-expiry error and exit code. Do not use `--insecure`, which disables the validation this scenario is demonstrating.
+Don't use `--insecure`; it turns off the validation this scenario is testing.
 
-The base Compose file publishes IPv4 loopback only. An initial refusal on `::1`, followed by connection to `127.0.0.1`, is separate from the certificate-expiry failure.
+### 4. Check with CertHub
 
-### 4. Run the diagnostic through CertHub
-
-Retain the shared Development allowlist entry for `localhost:8443`. Configure the machine-specific trust settings through .NET User Secrets rather than editing the tracked `appsettings.Development.json` file.
-
-The API project already includes a `UserSecretsId`; initialization is not required. Run from the repository root, replacing the example path with the actual absolute path on your machine:
+Development already allows `localhost:8443`. Configure custom-root trust through User Secrets:
 
 ```bash
 dotnet user-secrets set "TlsProbe:TrustMode" "CustomRoots" --project src/CertHub.Api
 dotnet user-secrets set "TlsProbe:TrustConfigurationId" "certhub-lab" --project src/CertHub.Api
 dotnet user-secrets set "TlsProbe:RootCertificatePaths:0" \
-  "/absolute/path/to/CertHub/lab/certificates/generated/certhub-lab-root-ca.cert.pem" \
+  "$(pwd)/lab/certificates/generated/certhub-lab-root-ca.cert.pem" \
   --project src/CertHub.Api
 ```
 
-The final `:0` sets the first root-certificate path. The probe uses its default ten-second timeout. User Secrets load automatically when the API runs in Development, and their values remain outside the repository. They are not encrypted. See the [API configuration guide](../../docs/api/tls-diagnostics.md#local-lab-settings-with-user-secrets) for configuration precedence and further details.
+See the [API guide](../../docs/api/tls-diagnostics.md#local-lab-settings-with-user-secrets) for how these settings are loaded.
 
-Start or restart the API so it uses the custom-root settings:
+Start or restart the API:
 
 ```bash
 dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
 ```
 
-In another terminal, submit the diagnostic:
+In another terminal:
 
 ```bash
 curl --silent --show-error --noproxy '*' \
@@ -146,13 +120,13 @@ curl --silent --show-error --noproxy '*' \
   -w '\nHTTP status: %{http_code}\n'
 ```
 
-Requests to the API use the trusted ASP.NET Core development certificate. If curl cannot validate that certificate, run `dotnet dev-certs https --trust`, approve the macOS prompt and restart the API. The probe's custom-root settings apply to the target connection, not the connection from curl to the API.
+If curl can't validate the API's own certificate, run `dotnet dev-certs https --trust` and restart the API. That certificate secures curl's connection to the API; the probe's trust settings apply to its connection to the lab.
 
 ## Evidence
 
-The following records the original checks on 25 October 2026. Preserve it as observed evidence; certificates produced by the generator will have different dates and fingerprints.
+Recorded on 25 October 2026.
 
-### Completed: certificate inspection
+### Certificate inspection
 
 ```text
 subject=CN=localhost
@@ -163,7 +137,7 @@ X509v3 Subject Alternative Name:
     DNS:localhost
 ```
 
-### Completed: offline verification
+### Offline verification
 
 ```text
 CN=localhost
@@ -171,11 +145,11 @@ error 10 at 0 depth lookup: certificate has expired
 error lab/certificates/generated/localhost-expired.cert.pem: verification failed
 ```
 
-Depth `0` identifies the server certificate.
+Depth `0` is the server certificate.
 
-### Completed: live verification - 25 October 2026
+### curl
 
-The expired certificate was rejected over a successful IPv4 TCP connection. The following curl excerpt records the target validation failure; no HTTP request was sent to the lab server:
+curl connected over IPv4 and rejected the certificate before sending a request:
 
 ```text
 * Connected to localhost (127.0.0.1) port 8443
@@ -183,9 +157,11 @@ The expired certificate was rejected over a successful IPv4 TCP connection. The 
 curl: (60) SSL certificate problem: certificate has expired
 ```
 
-The immediately following `echo $?` returned `60`.
+`echo $?` returned `60`.
 
-The CertHub API returned the following report at 06:09:16 UTC. HTTP `200` confirms report delivery; the target's TLS authentication and certificate validation failed:
+### CertHub report
+
+Report at 06:09:16 UTC, returned with HTTP `200`:
 
 ```json
 {
@@ -238,36 +214,31 @@ The CertHub API returned the following report at 06:09:16 UTC. HTTP `200` confir
     ]
 }
 ```
-`HTTP status: 200`
 
-The report records `CustomRoots` trust with configuration ID `certhub-lab`, preserves the expired certificate's metadata, and includes `CERT_EXPIRED`, `CERT_CHAIN_INVALID` with `NotTimeValid`, and `TLS_AUTHENTICATION_FAILED`. It contains no hostname-mismatch or not-yet-valid finding.
+The report shows custom-root trust, keeps the expired certificate's details, and gives `CERT_EXPIRED` alongside the platform's `NotTimeValid` chain status. There's no hostname or not-yet-valid finding, so expiry is clearly the only problem. The `::1` finding is the IPv6 attempt; TCP passed over IPv4.
 
-The `::1` connection refusal records the earlier IPv6 attempt. The overall TCP outcome passed because the subsequent IPv4 connection succeeded.
+This run predates the current TLS failure message format, which prefixes the exception type (see [TLS failure messages](../../docs/api/tls-diagnostics.md#tls-authentication-failure-details)).
 
 ## Resolution
 
-Issue and deploy a replacement server certificate whose validity period includes the current time, then repeat the check. Verify its hostname and trust chain as well as its dates.
+Deploy a replacement certificate that's currently valid, then check it again, confirming the hostname and chain as well as the dates.
 
-For this lab, restore the existing valid `localhost.pfx`, provided that certificate is still valid. Stop the overridden service:
+In the lab, stop the override and go back to the valid `localhost.pfx`:
 
 ```bash
 docker compose \
   -f lab/compose.yaml \
   -f lab/compose.expired.yaml \
   down
-```
 
-Ensure `CERTHUB_LAB_PFX_PASSWORD` now matches the valid PFX's export password, then start the base configuration:
-
-```bash
 docker compose -f lab/compose.yaml up -d
 ```
 
-Keep the API's custom-root trust settings unchanged and repeat the diagnostic request from step 4.
+Leave the API's trust settings as they are and repeat the request from step 4.
 
-### Completed: recovery verification - 25 October 2026
+### Recovery: 25 October 2026
 
-At 06:28:50 UTC, restoring the valid PFX resolved the failure under the same custom-root trust configuration and root fingerprint. All four stages passed, certificate and negotiated TLS details were captured, and no certificate or TLS failure findings remained.
+At 06:28:50 UTC, with the same trust configuration and root fingerprint, all four stages passed and only the IPv6 finding remained:
 
 ```json
 {
@@ -311,17 +282,17 @@ At 06:28:50 UTC, restoring the valid PFX resolved the failure under the same cus
 
 HTTP status: `200`.
 
-The valid server certificate expires on 5 January 2027. Its SHA-256 fingerprint differs from the expired certificate's fingerprint, confirming the certificate replacement. The remaining `TCP_CONNECTION_FAILED` finding concerns only the initial IPv6 attempt; IPv4 completed successfully. TLS 1.2 and the cipher suite shown above are observations from this run, not fixed requirements of the scenario.
+The fingerprint changed from `44CF…` to `80E6…`, which confirms the server is now presenting the replacement certificate. This is exactly the "has the renewed certificate actually been loaded?" check from an incident.
 
 ## Cleanup
 
-After the recovery check, the base configuration is running. Stop it with:
+After recovery the base configuration is running:
 
 ```bash
 docker compose -f lab/compose.yaml down
 ```
 
-If stopping before recovery, while the expired override is still selected, use both files instead:
+If you stop before recovery, include the override:
 
 ```bash
 docker compose \
@@ -330,9 +301,9 @@ docker compose \
   down
 ```
 
-Compose requires `CERTHUB_LAB_PFX_PASSWORD` to be set when processing either configuration, including during cleanup. User Secrets configure the API, not the Compose environment or the lab server's PFX password.
+Compose needs `CERTHUB_LAB_PFX_PASSWORD` set for every command, including `down`.
 
-Keep the API's custom-root settings unchanged until recovery verification is complete. Afterward, if these values were added only for the scenario, remove them:
+If you added the trust settings only for this scenario, remove them:
 
 ```bash
 dotnet user-secrets remove "TlsProbe:TrustMode" --project src/CertHub.Api
@@ -340,4 +311,4 @@ dotnet user-secrets remove "TlsProbe:TrustConfigurationId" --project src/CertHub
 dotnet user-secrets remove "TlsProbe:RootCertificatePaths:0" --project src/CertHub.Api
 ```
 
-Remove any additional root-array entries or other temporary probe overrides you added. Stop the API separately if it was started for this scenario; restart it before another check if you want the configuration changes applied. With no other trust overrides, the probe returns to system trust. Generated certificates remain available for later lab runs; cleanup does not delete them.
+Restart the API for the change to take effect. Generated certificates stay in place for later runs.
