@@ -2,69 +2,43 @@
 
 ## Purpose
 
-- Demonstrate certificate validation failure when the lab CA is absent from the client’s trust configuration.
+Show certificate validation failing when the client doesn't trust the CA that issued the server certificate.
 
 ## Setup
 
-- Server: CertHub.Lab.Server runs in Docker.
-- Client: The client is initially curl on the local machine.
-- Endpoint: Endpoint URL is https://localhost:8443.
-- Certificate authority: CA is a locally generated lab root CA.
-- Server certificate: Local root CA issues server certificate with DNS:localhost in the Subject Alternative Name.
-- Client trust: No explicit CA file is supplied. Curl uses its default trust configuration, which does not contain the lab root CA.
-- Authentication: The client validates the server certificate. The server does not request a client certificate.
+- **Server:** `CertHub.Lab.Server` in Docker, at `https://localhost:8443`.
+- **Client:** curl on the host.
+- **Server certificate:** issued by the lab root CA, with `DNS:localhost` in its SAN.
+- **Client trust:** no `--cacert`. curl uses its default trust store, which doesn't contain the lab CA.
+- **Authentication:** server only; no client certificate is requested.
 
 ## Expected result
 
-- TCP handshake succeeds, certificate validation fails, and no HTTP request is sent.
+TCP connects, certificate validation fails during the handshake, no HTTP request is sent, and curl exits with code `60`.
 
 ## Run
 
-Follow the [lab setup guide](../README.md) to generate the certificate set and supply `CERTHUB_LAB_PFX_PASSWORD` in the terminal used for Compose. Reuse an existing generated set if the CA and valid server certificate are still valid; the generator deliberately refuses to overwrite it.
-
-Run the following commands from the repository root. Use the base Compose configuration, which mounts the valid `localhost.pfx`. If the expired override is currently running, stop it using both Compose files before switching back to the base configuration.
-
-- Validate the Compose file from the repository root
+Follow the [lab setup guide](../README.md) to generate certificates and set `CERTHUB_LAB_PFX_PASSWORD`. Run from the repository root with the base Compose file; if another override is running, stop it first using the same files it was started with.
 
 ```bash
 docker compose -f lab/compose.yaml config --quiet
-```
-
-- Start the server
-
-```bash
 docker compose -f lab/compose.yaml up --build -d
-```
-
-- Inspect the server logs
-
-```bash
 docker compose -f lab/compose.yaml logs tls-server
 ```
 
-- Run `curl` command from  the repository root without the `--cacert`:
+Call the server without `--cacert`:
 
 ```bash
 curl \
   --verbose \
   https://localhost:8443/
+
+echo $?
 ```
 
 ## Evidence
 
-The following is a historical verification record. A newly generated certificate set has different validity dates and fingerprints; the recorded values are not prerequisites for this scenario.
-
-- The TCP connection succeeds over IPv4. Certificate validation fails during the TLS handshake, and no HTTP request is sent. Curl exits with code 60. 
-
-Run from  the repository root:
-
-```bash
-curl \
-  --verbose \
-  https://localhost:8443/
-```
-
-- Example output from the expected certificate validation failure observed on 7 October 2026.
+Recorded on 7 October 2026:
 
 ```text
 * Host localhost:8443 was resolved.
@@ -87,21 +61,17 @@ establish a secure connection to it. To learn more about this situation and
 how to fix it, please visit the web page mentioned above.
 ```
 
-- Verify exit code immediately after the failing curl command.
-
-```bash
-echo $?
-```
-
 ```text
 60
 ```
 
-- The initial IPv6 connection refusal is expected: Compose publishes the port on IPv4 127.0.0.1 only. Curl then connected successfully over IPv4. The first failure was a TCP connection failure, before TLS began.
+`unable to get local issuer certificate` means curl couldn't build a chain to any CA in its default store (`/etc/ssl/cert.pem`). The refused IPv6 connection is the usual IPv4-only fallback and unrelated to the certificate.
+
+## Resolution
+
+Give the client the lab CA, as in [scenario 01](01-valid-server-tls.md). In CertHub, the equivalent is custom-root trust; under system trust the probe reports `CERT_CHAIN_INVALID` with `PartialChain`, as shown in the [API guide](../../docs/api/tls-diagnostics.md).
 
 ## Cleanup
-
-- Stop and remove the lab containers using Docker Compose by running from the repository root:
 
 ```bash
 docker compose -f lab/compose.yaml down

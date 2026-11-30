@@ -1,62 +1,56 @@
-# CertHub Architecture Overview
+# CertHub architecture overview
 
 ## Problem
 
-TLS connectivity failures can be difficult to diagnose when certificate configuration, trust relationships and runtime behaviour are not readily visible.
+TLS failures between services are hard to diagnose when the certificate configuration, trust relationships and runtime behaviour aren't visible. Typical questions during an incident are:
 
-Common diagnostic challenges include:
+- Which certificate and trust store is this service actually using?
+- What does the chain look like, and what does each side need to trust?
+- Is this a certificate failure or something else, when the logs give one line?
+- Has the renewed certificate actually been loaded by the service?
 
-- Identifying which certificates and trust stores a service actually uses.
-- Understanding certificate chains and the trust requirements of each connection.
-- Distinguishing certificate validation failures from other connection failures when logs provide limited detail.
-- Tracking certificate expiry and verifying that renewed certificates have been loaded by the intended service.
+CertHub answers these by reporting the outcome of each connection stage together with the evidence collected from the attempt.
 
-CertHub aims to make these conditions easier to investigate by reporting diagnostic findings alongside the evidence available from a connection attempt.
+## How a diagnostic works
 
-## First Milestone
+The caller supplies a hostname and port. CertHub resolves the name, connects over TCP, and performs a TLS handshake using the hostname for server identity validation.
 
-The caller supplies an HTTPS URL. CertHub attempts a TLS connection to its host and port, using the hostname for server identity validation.
+- Certificate details, validation findings and connection errors are reported stage by stage.
+- No HTTP request or other application data is sent to the target.
+- A failed handshake is a normal diagnostic result, and evidence collected before the failure is kept.
+- A single timeout bounds the attempt, and caller cancellation is supported.
+- Only targets on an explicit allowlist can be probed.
 
-The diagnostic check:
+Certificate validation is always enforced. Findings report what was observed, kept separate from possible causes.
 
-- Reports available certificate metadata, validation findings and connection errors.
-- Inspects the TLS connection without sending an HTTP request to the target.
-- Treats a failed handshake as an expected diagnostic outcome and preserves any available evidence.
-- Uses a bounded timeout and supports cancellation.
-- Operates against controlled lab services.
+## Current scope
 
-Certificate validation remains enabled. The report distinguishes observed failures from possible causes that require further investigation.
+- On-demand server TLS diagnostics against allowed targets
+- System or custom-root trust
+- An optional operator-configured client certificate for mTLS targets
+- Optional ALPN offers
 
-## Scope
+## Roadmap
 
-The first milestone covers on-demand server TLS diagnostics against controlled lab endpoints.
+- Richer client-certificate evidence for mTLS
+- Persistent diagnostic history
+- Scheduled monitoring and certificate expiry alerts
+- Authentication, rate limiting and resolved-address restrictions
+- Azure deployment with operational logging and automated delivery
 
-Client certificates, persistent storage, scheduled checks, notifications and public deployment are outside this milestone.
+## Application structure
 
-## Future Work
+The solution uses a layered structure with dependencies pointing towards the domain and application layers. See [ADR 0001](../decisions/0001-application-structure.md).
 
-Planned extensions include:
+- **Domain:** diagnostic concepts and rules, with no dependency on networking, storage or ASP.NET.
+- **Application:** use cases, and interfaces for external capabilities.
+- **Infrastructure:** DNS, TCP and TLS probing, and later persistence and notifications.
+- **Api:** HTTP contracts, request validation, response mapping and dependency composition.
 
-- Client certificate support for mutual TLS diagnostics.
-- Persistent diagnostic history.
-- Scheduled monitoring and certificate expiry alerts.
-- Azure deployment with operational logging and automated delivery.
+The TLS lab server is part of the solution but has no project references to or from the product projects. They interact only over the network.
 
-## Application Structure
+## TLS lab
 
-The application uses a layered structure with dependencies directed towards the domain and application layers.
+The lab provides controlled, reproducible scenarios: a valid server first, then one failure at a time, such as an untrusted CA, a hostname mismatch or an expired certificate, plus mTLS and ALPN.
 
-- **Domain:** Diagnostic concepts and rules, independent of networking, storage and ASP.NET.
-- **Application:** Coordinates use cases and defines interfaces for external capabilities.
-- **Infrastructure:** Implements TLS connections and, in later milestones, persistence and notifications.
-- **Api:** Defines HTTP contracts, validates requests, maps responses and composes application dependencies.
-
-The TLS lab is independent of the product projects. Product and lab services interact over network connections rather than project references.
-
-## TLS Lab
-
-The lab provides controlled, reproducible scenarios for investigating TLS behaviour.
-
-It begins with a successful server TLS connection, then introduces individual failure conditions such as an untrusted certificate authority, a hostname mismatch or an expired certificate.
-
-Each scenario documents its configuration, expected outcome, observed evidence and resolution. This supports both learning and repeatable verification of CertHub’s diagnostic behaviour.
+Each scenario documents its configuration, expected result, recorded evidence and resolution, so CertHub's behaviour can be checked against a known cause. See the [lab setup guide](../../lab/README.md).

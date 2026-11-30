@@ -1,48 +1,30 @@
-# 03 Hostname Mismatch
+# 03 Hostname mismatch
 
 ## Purpose
 
-- Demonstrate certificate validation failure when a trusted certificate is presented for the wrong hostname.
+Show certificate validation failing when a trusted certificate is presented for the wrong hostname.
 
 ## Setup
 
-- Server: CertHub.Lab.Server runs in Docker.
-- Client: The client is initially curl on the local machine.
-- Endpoint: Endpoint URL is https://localhost:8443.
-- Certificate authority: CA is a locally generated lab root CA.
-- Server certificate: Local root CA issues server certificate with DNS:localhost in the Subject Alternative Name.
-- Client trust: The root CA's public certificate is supplied explicitly to curl for this request. The machine's global trust configuration remains unchanged.
-- Authentication: The client validates the server certificate. The server does not request a client certificate.
+- **Server:** `CertHub.Lab.Server` in Docker, on port `8443`.
+- **Client:** curl on the host, using `--resolve` to reach the server as `wrong-host.example`.
+- **Server certificate:** issued by the lab root CA, with only `DNS:localhost` in its SAN.
+- **Client trust:** the lab CA is passed to curl with `--cacert`.
+- **Authentication:** server only; no client certificate is requested.
 
 ## Expected result
 
-- TCP connects successfully, but hostname validation rejects the certificate. Curl sends no HTTP request and exits with code 60.
+TCP connects and the chain is trusted, but hostname validation rejects the certificate. curl sends no HTTP request and exits with code `60`.
 
 ## Run
 
-Follow the [lab setup guide](../README.md) to generate the certificate set and supply `CERTHUB_LAB_PFX_PASSWORD` in the terminal used for Compose. Reuse an existing generated set if the CA and valid server certificate are still valid; the generator deliberately refuses to overwrite it.
-
-Run the following commands from the repository root. Use the base Compose configuration, which mounts the valid `localhost.pfx`. If the expired override is currently running, stop it using both Compose files before switching back to the base configuration.
-
-- Validate the Compose file from the repository root
+Follow the [lab setup guide](../README.md) to generate certificates and set `CERTHUB_LAB_PFX_PASSWORD`. Run from the repository root with the base Compose file; if another override is running, stop it first using the same files it was started with.
 
 ```bash
 docker compose -f lab/compose.yaml config --quiet
-```
-
-- Start the server
-
-```bash
 docker compose -f lab/compose.yaml up --build -d
-```
-
-- Inspect the server logs
-
-```bash
 docker compose -f lab/compose.yaml logs tls-server
 ```
-
-- Run `curl` command from  the repository root with the `--cacert` and `--resolve`:
 
 ```bash
 curl \
@@ -57,11 +39,7 @@ echo $?
 
 ## Evidence
 
-The following is a historical verification record. A newly generated certificate set has different validity dates and fingerprints; the recorded values are not prerequisites for this scenario.
-
-- The TCP connection succeeds over IPv4. On the tested curl backend, TLS 1.3 negotiation completes before curl reports the hostname mismatch. Curl rejects the connection before sending an HTTP request and exits with code 60.
-
-- Example output from the expected certificate validation failure observed on 7 October 2026.
+Recorded on 7 October 2026. With this curl backend, the TLS 1.3 handshake completes before curl checks the hostname and rejects the connection:
 
 ```text
 * Added wrong-host.example:8443:127.0.0.1 to DNS cache
@@ -85,13 +63,13 @@ how to fix it, please visit the web page mentioned above.
 60
 ```
 
+CertHub's integration tests cover the same condition: the probe reports `CERT_HOSTNAME_MISMATCH`, and the report's `dnsNames` shows which names the certificate actually covers.
+
 ## Resolution
 
-- Use the correct endpoint identity, `https://localhost:8443/`, with the lab CA supplied.
+Connect using a name the certificate covers, `https://localhost:8443/`, with the lab CA supplied. In production, the fix is either correcting the client's target name or reissuing the certificate with the missing SAN.
 
 ## Cleanup
-
-- Stop and remove the lab containers using Docker Compose by running from the repository root:
 
 ```bash
 docker compose -f lab/compose.yaml down

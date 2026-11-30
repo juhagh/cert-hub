@@ -1,223 +1,166 @@
-# Diagnostic Report Design
+# Diagnostic report design
 
 ## Purpose
 
-CertHub reports the outcome of a TLS connection attempt and the evidence available to explain it.
+A CertHub report records what happened during one TLS connection attempt and the evidence that explains it. A failed connection is a normal result, not an error: the report shows which stage failed and keeps everything collected before the failure. Findings describe what was observed, separately from what might have caused it.
 
-A failed connection is an expected diagnostic result. The report distinguishes observed failures from possible causes
-and preserves evidence gathered before failure.
+## Scope
 
-## Current Scope
+The probe takes a DNS hostname and port, such as `localhost:8443`, and sends no HTTP request or other application data. IP-address targets aren't supported.
 
-CertHub checks a DNS hostname and port, such as `localhost:8443`, without sending an HTTP request or other application data.
-
-The probe optionally loads an operator-configured client PFX for TLS client authentication. Server trust and client credentials are configured independently. API callers do not supply certificate paths or passwords.
-
-IP-address targets remain outside the current scope.
+Server trust and an optional client PFX are configured by the operator, independently of each other. API callers never supply certificate paths or passwords.
 
 ## Target
 
-The report records:
+The report records the requested hostname and port, the IP address actually connected to, and the UTC time of the attempt. The requested hostname is used for server identity validation.
 
-- The requested hostname and port.
-- The IP address used for the connection, when available.
-- The UTC time of the diagnostic attempt.
+## Check outcomes
 
-The requested hostname is used for server identity validation.
+Each check reports one of three outcomes:
 
-## Check Outcomes
+- **Passed:** the check completed successfully.
+- **Failed:** the check ran and detected a failure.
+- **NotEvaluated:** the check wasn't reached.
 
-Each check has one of three outcomes:
+| Check | Passed | Failed | NotEvaluated |
+|---|---|---|---|
+| DNS resolution | At least one address resolved | Resolution failed | Not attempted |
+| TCP connection | A connection was established | All connection attempts failed | No connection attempted |
+| TLS authentication | The client-side handshake completed under the configured policy | The handshake failed, including certificate rejection | No TCP connection |
+| Certificate validation | The server certificate was accepted under the configured policy | Validation found one or more errors | Validation wasn't reached |
 
-- **Passed:** The check completed successfully.
-- **Failed:** The check ran and detected a failure.
-- **NotEvaluated:** The check was not reached or attempted.
-
-| Check                  | Passed                                                   | Failed                                                 | NotEvaluated                           |
-|------------------------|----------------------------------------------------------|--------------------------------------------------------|----------------------------------------|
-| DNS resolution         | At least one address was resolved                        | Resolution failed                                      | Resolution was not attempted           |
-| TCP connection         | A connection was established                             | The connection attempt failed                          | No connection was attempted            |
-| TLS authentication     | The client-side TLS authentication operation completed under the configured policy     | Authentication failed, including certificate rejection | TCP connectivity was unavailable       |
-| Certificate validation | The server certificate was accepted under the configured policy | Validation detected one or more errors                 | Certificate validation was not reached |
-
-Certificate validation occurs during TLS authentication. If the server certificate is rejected, both checks can be Failed.
-
-A failed check does not erase evidence already collected.
-
-## Client Authentication Evidence
-
-`ConfiguredClientCertificate` contains metadata from the configured PFX after successful loading and the private-key check. It is null when no client credential is configured. A configured credential that cannot load or lacks a private key causes an exception; it is not represented by a null summary in a returned report.
-
-The summary is captured before networking and retained in every returned report, including DNS, TCP and TLS failure reports. It describes a local credential available for TLS selection. Its presence does not establish that the certificate was selected, sent or accepted remotely.
-
-The summary includes subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP SAN entries. It excludes file paths, passwords and private-key material. The validity dates are metadata; the summary does not assert that the client certificate is valid or trusted by the server.
-
-Successful client-side TLS authentication does not establish that the server accepted the client certificate. Depending on the negotiated protocol and platform, server rejection may become observable only during subsequent communication. CertHub currently ends its inspection after the authentication operation.
-
-Consequently, `TlsAuthentication: Passed` must not be interpreted as confirmed mutual authentication or application access. `CertificateValidation` describes the server certificate, independently of the server’s decision about the client.
-
-Integration tests use server-side observations to verify presentation, acceptance and rejection of client certificates. Those observations are test evidence and are unavailable to the production probe.
-
-Unreadable PFX files, incorrect passwords and credentials without a private key are local configuration failures. They propagate as exceptions rather than becoming target diagnostic findings.
+Certificate validation runs inside TLS authentication, so a rejected server certificate fails both checks. A failed check never removes evidence that was already collected.
 
 ## Evidence
 
-The report contains the following information when available:
+| Section | Contents |
+|---|---|
+| Connection | Connected IP, TCP-stage duration (including earlier failed address attempts), and TLS version, cipher suite and application protocol after a successful handshake |
+| Server certificate | Subject, issuer, validity dates, SHA-256 fingerprint, DNS SANs and IP SANs |
+| Configured client certificate | The same fields for the loaded client PFX, or null when none is configured |
+| Certificate chain | The platform-built server chain, leaf first, with status codes per certificate and for the chain overall |
+| Findings | A stable code and a readable message with supporting details |
+| Trust context | Trust mode, configuration ID, custom-root fingerprints and evaluation time |
 
-| Section            | Evidence                                                                                                                                                                                  |
-|--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Connection         | Connected IP, TCP-stage duration, negotiated TLS version, cipher suite and application protocol when available. TCP-stage duration includes possible earlier failed address attempts and is currently recorded on TCP success. |
-| Server certificate | Subject, issuer, validity dates, SHA-256 fingerprint, DNS SAN names and IP SAN addresses.                                                                                                                                  |
-| Configured client certificate | Subject, issuer, validity dates, SHA-256 fingerprint and DNS/IP SAN entries from the successfully loaded client credential; null when none is configured. |
-| Certificate chain  | Platform-built server chain in leaf-to-root order, with a certificate summary and status codes per element, plus overall chain status codes. Human-readable details remain in findings.                                                                                          |
-| Findings           | Stable finding code, readable explanation and supporting details                                                                                                                          |
-| Trust context      | Trust mode, configuration identifier and certificate evaluation time, configured custom-root fingerprints                                                                                 |
-
-Unavailable information is omitted or represented as absent. It must not be interpreted as a successful check.
-
-Certificate metadata may be partial. The built chain is not claimed to be an exact list of certificates sent by the
-server.
+Evidence that wasn't collected is null or empty. Missing evidence is never a sign that a check passed.
 
 ### Subject Alternative Names
 
-`CertificateSummary.DnsNames` and `CertificateSummary.IpAddresses` contain DNS-name and IP-address entries from the certificate's SAN extension. Both the server and configured client summaries use these fields.
+`CertificateSummary.DnsNames` and `CertificateSummary.IpAddresses` hold the DNS and IP entries from the SAN extension, for both the server and client certificate summaries.
 
-Each collection is initialized and empty when that entry type is absent, including when the certificate has no SAN extension. A missing certificate summary remains null; an empty SAN collection does not indicate that the certificate itself is missing.
+Each collection is empty when that entry type is absent. DNS entries are kept as the platform parses them, without lowercasing, deduplication or matching. IP entries use `IPAddress.ToString()`. Order is preserved within each type. Other SAN types such as URI or email aren't represented, and the subject CN is never used to fill in DNS entries.
 
-DNS entries are recorded as returned by the platform SAN parser without application-level matching, deduplication or lowercasing. IP entries are formatted using `IPAddress.ToString()`, including IPv4 and IPv6 addresses. Entries retain their order within each type; these separate arrays do not represent interleaving between DNS and IP entries in the extension.
+Extracting SANs doesn't affect acceptance; platform validation decides hostname matching. DNS SANs are still reported when hostname validation rejects the certificate, which makes mismatches easy to see.
 
-Only DNS and IP SAN types are represented in this milestone. An empty pair of arrays does not establish that the certificate has no other SAN types, such as URI or email entries. The subject CN is not used to populate DNS SAN evidence.
+### Server certificate chain
 
-SAN extraction describes certificate contents and does not change acceptance. Platform validation still determines hostname matching, trust and usage. DNS SAN evidence remains available when hostname validation rejects the server certificate. IP SAN evidence does not expand the API's hostname-only target contract.
+`TlsDiagnosticReport.ServerCertificateChain` is an immutable list of `CertificateChainElement` values, leaf first. Each element holds a `CertificateSummary` and its `StatusCodes`. An incomplete chain stops before the root.
 
-### Server Certificate Chain
+`TlsDiagnosticReport.ServerChainStatusCodes` holds the overall chain status. Status values are `X509ChainStatusFlags` names, and the descriptive text goes in the `CERT_CHAIN_INVALID` finding. Status sets can differ between platforms.
 
-`TlsDiagnosticReport.ServerCertificateChain` is an immutable collection of `CertificateChainElement` values in platform-built leaf-to-root order. Each element holds a `CertificateSummary` and an immutable `StatusCodes` collection. An incomplete chain can terminate before reaching a root.
+The probe copies certificate summaries and statuses during the validation callback, before the platform disposes the chain. The domain report holds no live certificate or chain objects. Capturing evidence never changes the validation result.
 
-`TlsDiagnosticReport.ServerChainStatusCodes` contains the overall platform chain statuses. Both overall and per-element values are recorded as strings from `X509ChainStatusFlags`; explanatory platform messages remain in `CERT_CHAIN_INVALID` findings. The status sets can vary across platforms.
+The chain is the one the platform built under the configured trust policy, so it can include locally available certificates or configured custom roots, not only what the server sent. Automatic issuer downloads are disabled.
 
-The probe copies the certificate summaries and statuses during the server validation callback, before callback-owned objects become unavailable. No live platform certificate or chain objects are retained in the domain report. Capturing this evidence does not alter validation or permit an invalid certificate.
+Chain evidence is kept after the certificate is rejected. For an expired leaf under a valid root, `NotTimeValid` appears on the leaf and in the overall status, and the root's status list is empty.
 
-The chain reflects the platform's construction under the configured trust policy. It can include locally available certificates or configured custom roots; it is not an exact list of certificates sent by the server. Automatic issuer-certificate downloads remain disabled.
+Both collections are empty when no chain was captured, such as after a DNS or TCP failure. Chain status doesn't cover hostname matching, so an empty status list has to be read alongside the check outcomes.
 
-Evidence is retained after certificate rejection and later TLS failure when the callback supplied it. For an expired server leaf under a valid trusted root, `NotTimeValid` can appear on the leaf and in the overall statuses while the root's statuses are empty.
+### Client certificate
 
-Both report collections are initialized to empty when no chain evidence was captured, including DNS/TCP failures. Empty statuses are not a standalone success indicator: validation might not have run, and chain status does not represent hostname matching. Check outcomes and findings determine how to interpret the evidence.
+`ConfiguredClientCertificate` holds the metadata of the client PFX after it loads and passes the private-key check. It's null when no client certificate is configured. A PFX that can't be loaded, or has no private key, throws a configuration exception instead of producing a report.
 
-### Application Protocol Negotiation
+The summary is captured before networking, so it appears in every report, including DNS, TCP and TLS failures. It excludes file paths, passwords and key material. Its validity dates are metadata only; the probe doesn't validate the client certificate.
 
-The operator can configure an ordered `TlsProbeOptions.ApplicationProtocols` array of ALPN identifiers. The default empty array offers no application protocols. Entries are passed to `SslClientAuthenticationOptions.ApplicationProtocols` in their configured order.
+`TlsAuthentication: Passed` means the handshake completed on the client side. It isn't confirmation of mutual authentication: depending on the protocol and server, a rejected client certificate may only become visible on the first application request, and the probe stops after the handshake. `CertificateValidation` always refers to the server certificate.
 
-The configuration contract accepts only nonempty, non-whitespace-only printable ASCII identifiers of at most 255 characters. The array and its entries must not be null. Duplicate identifiers are rejected using ordinal, case-sensitive comparison. Values are not trimmed or normalized. These are application configuration rules; ALPN's wire format supports opaque byte identifiers more broadly.
+The integration tests verify presentation, acceptance and rejection of client certificates by observing the test server directly.
 
-After `AuthenticateAsClientAsync` completes successfully, the probe copies `SslStream.NegotiatedApplicationProtocol` into `ConnectionSummary.ApplicationProtocol`. The default negotiated value becomes null; otherwise the report contains the selected identifier, such as `h2` or `http/1.1`.
+### Application protocol negotiation
 
-Successful TLS does not require ALPN negotiation. If either peer does not offer ALPN, authentication can succeed while this evidence remains null. The field is also null in reports where authentication did not complete successfully. It does not introduce a separate check outcome or establish why a protocol was not selected.
+`TlsProbeOptions.ApplicationProtocols` is an ordered list of ALPN identifiers, empty by default. The entries are passed to `SslClientAuthenticationOptions.ApplicationProtocols` in configured order.
 
-ALPN negotiation occurs within TLS. CertHub sends no application data, so selecting a protocol does not confirm HTTP behaviour, application access or remote client-certificate acceptance. The server and platform determine the negotiated result from the offered protocols; the configured client preference order is not a guarantee of selection.
+Identifiers must be non-empty printable ASCII of at most 255 characters, with no duplicates under case-sensitive comparison. Values aren't trimmed or normalized. This is CertHub's own rule; ALPN itself allows arbitrary bytes.
 
-## Validation Policy
+After a successful handshake, the probe copies `SslStream.NegotiatedApplicationProtocol` into `ConnectionSummary.ApplicationProtocol`. The field is null when no protocol was negotiated or the handshake failed. TLS can succeed without ALPN, so there's no separate ALPN outcome.
 
-Certificate validation remains enforced.
+The server selects the protocol from the offers. Because CertHub sends no application data, a selected protocol doesn't confirm HTTP behaviour or application access.
 
-The probe captures available certificate information and validation errors, then rejects certificates that fail the
-configured policy. It does not accept invalid certificates merely to complete the handshake.
+## Validation policy
 
-The policy checks:
+Certificate validation is always enforced. The probe captures certificate details and validation errors, then rejects certificates that fail the policy. It never accepts an invalid certificate just to finish the handshake.
 
-- Server identity against the requested hostname.
-- Certificate-chain trust.
-- Certificate validity periods.
-- Suitability for TLS server authentication.
+The platform checks:
 
-Platform TLS and certificate facilities perform these checks. CertHub translates their results into diagnostic findings.
+- server identity against the requested hostname
+- chain trust
+- validity periods
+- suitability for TLS server authentication
 
-Revocation checking and automatic issuer-certificate downloads are disabled by the current implementation. These
-limitations are documented here; the report does not yet contain explicit policy fields for them.
+CertHub turns those results into findings. Revocation checking and automatic issuer downloads are disabled; the report doesn't yet have fields recording this policy.
 
-## Trust Context
+## Trust context
 
-The probe supports two trust modes:
+There are two trust modes:
 
-- **System:** Use the operating system's trust anchors.
-- **CustomRoots:** Use explicitly configured root certificates as trust anchors.
+- **System:** the operating system's trust anchors.
+- **CustomRoots:** explicitly configured root certificates.
 
-Each report records the mode and a configuration identifier, such as `system` or `lab-root-ca`. Custom-root fingerprints
-identify the roots used.
-
-System trust may differ between machines. The identifier alone does not guarantee identical trust configuration.
-
-Trust configuration is controlled by the application. API callers do not upload CA certificates in the first version.
+Each report records the mode and a configuration ID, such as `system` or `certhub-lab`, plus the fingerprints of any custom roots. System trust varies between machines, so the same ID doesn't guarantee the same trust store. Trust is configured by the operator; API callers can't upload CA certificates.
 
 ## Findings
 
-A report can contain multiple findings. For example, a certificate may be expired and fail hostname validation.
+A report can contain several findings, for example an expired certificate that also fails hostname validation.
 
-Initial finding categories include:
-
-| Stage       | Codes                                                                |
-|-------------|----------------------------------------------------------------------|
-| DNS         | `DNS_RESOLUTION_FAILED`, `DNS_TIMEOUT`                               |
-| TCP         | `TCP_CONNECTION_FAILED`, `TCP_TIMEOUT`                               |
-| TLS         | `TLS_AUTHENTICATION_FAILED`, `TLS_CONNECTION_FAILED`, `TLS_TIMEOUT`  |
+| Stage | Codes |
+|---|---|
+| DNS | `DNS_RESOLUTION_FAILED`, `DNS_TIMEOUT` |
+| TCP | `TCP_CONNECTION_FAILED`, `TCP_TIMEOUT` |
+| TLS | `TLS_AUTHENTICATION_FAILED`, `TLS_CONNECTION_FAILED`, `TLS_TIMEOUT` |
 | Certificate | `CERT_NOT_PRESENTED`, `CERT_HOSTNAME_MISMATCH`, `CERT_CHAIN_INVALID`, `CERT_EXPIRED`, `CERT_NOT_YET_VALID` |
 
-Incomplete chains and invalid usage currently appear as platform details under CERT_CHAIN_INVALID, rather than dedicated
-codes.
+Incomplete chains and invalid key usage appear as platform details under `CERT_CHAIN_INVALID` rather than as their own codes. Unexpected implementation errors propagate as exceptions.
 
-Chain-status codes are retained in the structured overall and per-element collections, with explanatory details in `CERT_CHAIN_INVALID` messages. Unexpected implementation errors propagate.
+A timeout doesn't prove the server is down, so the finding reports the timeout and the stage, not a cause.
 
-A timeout does not prove that the server is down. Findings describe what was observed without asserting an unsupported
-cause.
+### TLS failure messages
 
-### TLS Failure Exception Details
+`TlsExceptionFormatter` in Infrastructure builds the messages for both `TLS_AUTHENTICATION_FAILED` (`AuthenticationException`) and `TLS_CONNECTION_FAILED` (`IOException`). It walks the `InnerException` chain from outermost to innermost and joins `TypeName: Message` entries with ` --> `.
 
-The Infrastructure `TlsExceptionFormatter` formats exceptions caught by both the TLS-stage `AuthenticationException` and `IOException` handlers. It follows `InnerException` from outermost to innermost, using `TypeName: Message` entries joined with ` --> `. The stable finding codes remain `TLS_AUTHENTICATION_FAILED` and `TLS_CONNECTION_FAILED`, respectively; only their explanatory messages change.
+The chain is capped at ten entries. If more remain, `[Further inner exceptions omitted]` is appended. Individual messages aren't truncated, and `AggregateException` branches aren't expanded.
 
-At most ten exception entries are included, counting the outer exception. When another exception remains, the formatter appends `[Further inner exceptions omitted]` as a final segment. The depth limit does not bound individual message lengths. The helper follows one inner-exception chain and does not flatten aggregate-exception branches.
+Stack traces aren't included, and message text is kept as is. Platform wording and exception types aren't portable, so CertHub doesn't classify causes by matching text. Findings hold strings only, never platform exception objects.
 
-No stack trace or other exception properties are appended. Original message text is preserved without redaction, normalization or interpretation. Platform messages and exception types are supporting observations, not portable cause codes or proof of a particular TLS alert. No classification is derived by matching their wording.
+Caller cancellation still takes precedence in both handlers. Formatter tests cover exact output and both sides of the ten-entry cap, and the ALPN no-overlap integration test checks that the formatted type prefix reaches the report.
 
-The helper is internal to Infrastructure; domain findings continue to contain strings rather than platform exception objects. Deterministic tests cover exact formatting and both sides of the depth boundary. A real no-overlap TLS test verifies the formatted exception-type prefix reaches the report.
+## Timeout and cancellation
 
-Caller cancellation retains precedence in both handlers through their existing cancellation checks. Existing outcomes, certificate evidence, timeout behaviour and DNS/TCP exception handling are unchanged by this formatting step. The existing formatter tests cover shared formatting behaviour, and the no-overlap test exercises the authentication-failure wiring. The connection-failure handler now reuses that formatter; this change adds no new controlled IOException-path test or manual connection-failure evidence.
+One timeout covers all network stages and starts after the client PFX is loaded. PFX loading itself isn't cancellable by the timeout.
 
-## Timeout and Cancellation
+When the timeout expires, the report names the stage and keeps the evidence collected so far. Caller cancellation propagates to the caller instead of being reported as a target timeout.
 
-The diagnostic attempt has a bounded timeout.
+## Example outcomes
 
-The timeout budget starts after client credential loading and is shared across the network diagnostic stages. Synchronous certificate-file loading is not cancellable through this timeout.
+| Scenario | DNS | TCP | TLS authentication | Certificate validation |
+|---|---|---|---|---|
+| Valid server certificate | Passed | Passed | Passed | Passed |
+| Untrusted certificate chain | Passed | Passed | Failed | Failed |
+| Hostname mismatch | Passed | Passed | Failed | Failed |
+| Expired certificate | Passed | Passed | Failed | Failed |
+| TLS failure before validation (e.g. no shared ALPN protocol) | Passed | Passed | Failed | NotEvaluated |
+| TCP connection refused | Passed | Failed | NotEvaluated | NotEvaluated |
+| DNS resolution failure | Failed | NotEvaluated | NotEvaluated | NotEvaluated |
 
-When the probe's timeout expires, the report identifies the stage where it occurred and preserves existing evidence.
+Certificate details remain available when validation fails. Negotiated connection details are recorded only after a successful handshake.
 
-Caller cancellation propagates to the caller and is not reported as a target timeout.
+## Types
 
-## Example Outcomes
+In `CertHub.Domain/Diagnostics/`:
 
-These examples describe expected behaviour with validation enforced.
-
-| Scenario                      | DNS    | TCP          | TLS authentication | Certificate validation |
-|-------------------------------|--------|--------------|--------------------|------------------------|
-| Valid server certificate      | Passed | Passed       | Passed             | Passed                 |
-| Untrusted certificate chain   | Passed | Passed       | Failed             | Failed                 |
-| Hostname mismatch             | Passed | Passed       | Failed             | Failed                 |
-| Expired certificate           | Passed | Passed       | Failed             | Failed                 |
-| TLS failure before validation | Passed | Passed       | Failed             | NotEvaluated           |
-| TCP connection refused        | Passed | Failed       | NotEvaluated       | NotEvaluated           |
-| DNS resolution failure        | Failed | NotEvaluated | NotEvaluated       | NotEvaluated           |
-
-Certificate metadata can remain available when certificate validation fails. Negotiated connection information is
-recorded only when the probe can establish it.
-
-## Implemented Types
-
-The following types are implemented under `CertHub.Domain/Diagnostics/`:
-
-- `CheckOutcome` — Passed, Failed or NotEvaluated.
-- `DiagnosticFinding` — A finding code, and a message with explanation and supporting details.
-- `CertificateSummary` — Certificate metadata, including immutable DNS/IP SAN collections, reused for the server certificate and configured client credential.
-- `CertificateChainElement` — A certificate summary and immutable platform status-code collection for one built-chain element.
-- `TlsDiagnosticReport` — Target, check outcomes, server and configured client certificate summaries, structured server chain evidence, connection evidence, findings and trust context.
-- `ConnectionSummary`
-- `TrustContext`
-- `TrustMode`
+- `CheckOutcome`: `Passed`, `Failed` or `NotEvaluated`
+- `DiagnosticFinding`: a finding code and message
+- `CertificateSummary`: certificate metadata with immutable DNS and IP SAN collections, used for both server and client certificates
+- `CertificateChainElement`: one chain element's summary and status codes
+- `TlsDiagnosticReport`: target, outcomes, certificate summaries, chain evidence, connection details, findings and trust context
+- `ConnectionSummary`: connected IP, TCP duration and negotiated TLS details
+- `TrustContext` and `TrustMode`: the trust configuration used for the attempt

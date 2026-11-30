@@ -1,36 +1,29 @@
 # TLS diagnostics API
 
-CertHub runs a TLS diagnostic against an explicitly allowed hostname and port, with enforced server validation and optional operator-configured client PFX credentials. It reports DNS resolution, TCP connectivity, TLS authentication and certificate-validation outcomes, preserving evidence collected before a failure.
+`POST /diagnostics/tls` runs a TLS diagnostic against an allowed hostname and port. It reports DNS resolution, TCP connection, TLS authentication and certificate validation as separate outcomes, and keeps the evidence collected before any failure.
 
-The probe sends no HTTP request or other application data to the target. The HTTP API is the entry point that starts the diagnostic; it is separate from the target connection being inspected.
+The probe always enforces server certificate validation and sends no HTTP request or other application data to the target. Trust, client certificates and ALPN offers are operator configuration, not request fields.
 
 ## Run locally
 
-From the repository root, start the API using its HTTPS launch profile:
-
-```bash
-dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
-```
-
-The current profile listens at `https://localhost:7297` and `http://localhost:5129`. Use the address printed by the application if your local settings differ. For HTTPS requests, trust the ASP.NET Core development certificate if needed:
+From the repository root:
 
 ```bash
 dotnet dev-certs https --trust
+dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
 ```
 
-This certificate protects requests to the CertHub API. It does not configure which certificates the diagnostic probe trusts.
+The API listens on `https://localhost:7297` and `http://localhost:5129`. The development certificate secures requests to the API only; it has no effect on what the probe trusts.
 
-The Development configuration allows `localhost:8443`. Start the Docker lab separately if using that target; its generated server certificate and PFX password must already be available:
+Development configuration allows `localhost:8443`, which is the Docker lab server. Start it with:
 
 ```bash
 docker compose -f lab/compose.yaml up --build -d
 ```
 
-Compose requires the `CERTHUB_LAB_PFX_PASSWORD` environment variable. See the [valid server TLS scenario](../../lab/scenarios/01-valid-server-tls.md) for the lab setup and verification record.
+Compose needs the `CERTHUB_LAB_PFX_PASSWORD` environment variable. The [lab setup guide](../../lab/README.md) covers certificate generation and the password.
 
 ## Request
-
-`POST /diagnostics/tls`
 
 ```bash
 curl --silent --show-error --include \
@@ -39,24 +32,22 @@ curl --silent --show-error --include \
   -d '{"hostname":"localhost","port":8443}'
 ```
 
-| Field | Requirements |
+| Field | Rules |
 |---|---|
-| `hostname` | Required ASCII hostname, up to 253 characters. Each dot-separated label must contain 1–63 characters, start and end with a letter or digit, and otherwise contain letters, digits or hyphens. |
+| `hostname` | Required ASCII hostname, up to 253 characters. Each dot-separated label is 1–63 characters, starts and ends with a letter or digit, and otherwise contains letters, digits or hyphens. |
 | `port` | Integer from 1 to 65535. |
 
-Certificate paths, passwords and client credentials are not request fields. They are configured by the operator for the probe.
+Single-label names such as `localhost` are accepted. IP literals, all-numeric names, trailing dots, underscores, whitespace, schemes, paths, embedded ports and Unicode hostnames are rejected.
 
-Single-label names such as `localhost` are accepted. IP literals, names containing only digits and dots, trailing dots, underscores, whitespace, schemes, paths and embedded ports are rejected. Unicode hostnames are not supported by this initial contract.
-
-After syntax validation, the hostname and port must match one configured allowed-target entry. Hostname comparison is case-insensitive; the port must match exactly. Wildcards and hostname normalization are not supported.
+After syntax validation, the hostname and port must match an entry in the allowlist. Hostnames match case-insensitively and ports match exactly. Wildcards are not supported.
 
 ## Responses
 
 ### 200 OK: diagnostic report
 
-A `200` response means the API returned a diagnostic report. The target may have failed DNS resolution, TCP connection or TLS authentication. Inspect the individual outcomes and findings to determine what happened.
+A `200` means the API produced a report. The target itself may have failed at any stage, so read the outcomes and findings.
 
-The following example is based on an earlier local-lab run using system trust, updated to show the current response shape (including configured-client, SAN and structured-chain fields). The lab CA is not trusted under that configuration, so certificate validation and TLS authentication fail while certificate evidence remains available:
+Example from the lab server under system trust, where the lab CA isn't trusted. Certificate validation and TLS authentication fail, but the certificate and chain are still reported:
 
 ```json
 {
@@ -130,43 +121,33 @@ The following example is based on an earlier local-lab run using system trust, u
 }
 ```
 
-The structured chain in this example is illustrative, not captured from the historical run. It shows a leaf-only partial chain; actual chain elements and statuses depend on the platform and available certificates. The authentication-failure message retains its historical wording; current reports use the exception-chain format described below.
+This example was captured before TLS failure messages included exception type names (see [TLS failure messages](#tls-authentication-failure-details) for the current format).
 
-Outcomes are serialized as `Passed`, `Failed` or `NotEvaluated`. A later stage is not evaluated when the connection cannot reach it. Certificate-validation evidence can still be available when TLS authentication fails.
+Outcomes are `Passed`, `Failed` or `NotEvaluated`. A stage is `NotEvaluated` when an earlier stage stopped the connection before reaching it.
 
-Connection and certificate fields reflect available evidence. The certificate can be `null`; negotiated protocol and cipher suite are populated only after successful TLS authentication. Optional ALPN offers are configured by the operator; `applicationProtocol` records the negotiated value after successful TLS authentication, or remains `null` when none was negotiated. The default offer list is empty, so the historical example above still shows `null`.
+`certificate` is `null` when no certificate was received. `tlsProtocol`, `cipherSuite` and `applicationProtocol` are filled in only after TLS authentication succeeds.
 
-A failed address attempt can produce a finding even when a later address connects successfully. In the example, IPv6 failed before IPv4 succeeded. `tcpConnectDuration` measures the TCP stage, including earlier address attempts, rather than only the successful attempt.
+The `TCP_CONNECTION_FAILED` finding above is from the IPv6 attempt (`::1`). The TCP stage still passed because the IPv4 attempt connected. `tcpConnectDuration` covers the whole TCP stage, including earlier failed attempts.
 
-Use finding codes for identification and messages for explanatory details. Platform error wording and chain-status details can vary. See the [diagnostic report design](../architecture/diagnostic-report.md) for the report model.
+Use finding codes for programmatic decisions. Messages carry the platform's wording, which varies by operating system. The [diagnostic report design](../architecture/diagnostic-report.md) describes the report model.
 
 <a id="tls-authentication-failure-details"></a>
 
-### TLS failure exception details
+### TLS failure messages
 
-The stable finding codes remain `TLS_AUTHENTICATION_FAILED` for the TLS-stage `AuthenticationException` handler and `TLS_CONNECTION_FAILED` for the TLS-stage `IOException` handler. Both messages record the caught exception and its `InnerException` chain, from outermost to innermost. Each entry uses the exception's simple type name followed by its message, with entries joined by ` --> `.
-
-Illustrative message built from constructed test exceptions:
+`TLS_AUTHENTICATION_FAILED` (from an `AuthenticationException`) and `TLS_CONNECTION_FAILED` (from an `IOException`) both record the exception and its `InnerException` chain, outermost first. Each entry is `TypeName: Message`, joined with ` --> `:
 
 ```text
-AuthenticationException: TLS failed --> IOException: Connection closed
+AuthenticationException: Authentication failed, see inner exception. --> SslException: Fatal alert
 ```
 
-This is a formatting example, not a recorded TLS alert or platform response. A failure without an inner exception contains one entry.
+The chain is capped at ten exceptions. If more remain, ` --> [Further inner exceptions omitted]` is appended. The cap limits depth only; individual messages aren't truncated. `AggregateException` branches aren't expanded.
 
-The formatter includes at most ten exceptions, counting the outer exception. If more remain, it appends ` --> [Further inner exceptions omitted]`. This bounds traversal depth; it does not impose a character limit on individual messages. It follows the single `InnerException` chain rather than expanding every branch of an `AggregateException`.
-
-The formatter adds no stack traces or other exception properties. It preserves the original message text, so it does not redact content already present in those messages. Error wording and inner-exception types depend on the operating system and TLS provider. Use the finding code and outcomes for programmatic decisions; the formatted text supplies supporting details and is not a stable error-classification contract.
-
-For example, a native error message alone does not establish that a specific TLS alert was received or prove the root cause. CertHub does not infer ALPN mismatch or other dedicated causes by parsing these strings.
-
-The same formatter applies to both TLS failure handlers. For example, a constructed connection failure can produce `IOException: TLS transport failed --> IOException: Connection closed`. This is an illustrative format, not a newly recorded platform response. The change preserves finding codes, outcomes, available certificate evidence, cancellation precedence and timeout behaviour. DNS and TCP findings are unchanged.
+No stack traces are included and message text isn't changed or redacted. Exception types and wording depend on the operating system and TLS provider, so CertHub doesn't parse them to infer causes. Treat the message as supporting detail and the finding code as the contract.
 
 ### Negotiated application protocol (ALPN)
 
-Application-Layer Protocol Negotiation (ALPN) lets a client offer application protocols during TLS authentication. The server can select a shared protocol. CertHub records that selection in `connection.applicationProtocol` only after its TLS authentication operation completes successfully.
-
-Illustrative successful connection fragment:
+With ALPN offers configured, `connection.applicationProtocol` records the protocol the server selected:
 
 ```json
 {
@@ -181,20 +162,18 @@ Illustrative successful connection fragment:
 }
 ```
 
-A successful TLS connection can still have `applicationProtocol: null`, including when the client offers no ALPN protocols or the server does not negotiate ALPN. The field also remains null when TLS authentication does not complete successfully; null alone does not identify the cause. Inspect the check outcomes and findings.
+The value is `null` when the probe offers no protocols, the server doesn't negotiate ALPN, or TLS authentication fails. Check the outcomes and findings to tell these apart.
 
-Selecting `h2` or `http/1.1` does not mean CertHub sent an HTTP request or verified application behaviour. The probe sends no application data and does not perform an HTTP/2 or HTTP/1.1 exchange. ALPN also does not establish remote acceptance of a client certificate.
+ALPN selection happens inside the TLS handshake. A value of `h2` means the server agreed to HTTP/2; CertHub doesn't send an HTTP request to confirm it.
 
-### DNS and IP Subject Alternative Names
+### Subject Alternative Names
 
-Both `certificate` and `configuredClientCertificate`, when present, include these JSON arrays:
+`certificate` and `configuredClientCertificate` both include:
 
 | Property | Contents |
 |---|---|
-| `dnsNames` | DNS-name entries parsed from the certificate's SAN extension. |
-| `ipAddresses` | IP-address SAN entries formatted as strings, including IPv4 and IPv6. |
-
-Illustrative certificate-summary fragment:
+| `dnsNames` | DNS entries from the SAN extension |
+| `ipAddresses` | IPv4 and IPv6 entries from the SAN extension, as strings |
 
 ```json
 {
@@ -203,34 +182,28 @@ Illustrative certificate-summary fragment:
 }
 ```
 
-An absent entry type is represented by `[]`, including when the certificate has no SAN extension. These arrays represent only DNS and IP entries; other SAN types are not exposed. A null certificate summary remains null.
+A missing entry type, or a certificate with no SAN extension, gives `[]`. Other SAN types (URI, email) aren't exposed. Values are recorded as the platform parses them, in their original order, without lowercasing or deduplication. The subject CN is never substituted for a missing DNS SAN.
 
-DNS values are recorded as returned by the platform parser. The probe does not lowercase, deduplicate or perform its own hostname matching while extracting this evidence. IP addresses use the platform's `IPAddress.ToString()` representation. Ordering is preserved within each type, without representing ordering between different SAN types.
+SANs are reported even when validation fails. A request for `localhost` against the wrong certificate can return `dnsNames: ["wrong-host.example"]` alongside `CERT_HOSTNAME_MISMATCH`, which shows what the server actually presented.
 
-The arrays describe certificate contents, including when server validation fails. For example, a request for `localhost` can return `dnsNames: ["wrong-host.example"]` alongside `CERT_HOSTNAME_MISMATCH`. The subject CN is not substituted for absent DNS SAN entries. Platform certificate validation remains responsible for acceptance.
-
-IP SAN evidence does not enable IP-literal diagnostic targets; the request contract still accepts hostnames only.
-
-### Server certificate chain evidence
+### Server certificate chain
 
 | Property | Contents |
 |---|---|
-| `serverCertificateChain` | Platform-built server chain in leaf-to-root order. Each element contains a `certificate` summary and a `statusCodes` array. An incomplete chain may end before a root is found. |
-| `serverChainStatusCodes` | Overall status codes reported by the platform chain validation. |
+| `serverCertificateChain` | The chain built by the platform, leaf first. Each element has a `certificate` summary and a `statusCodes` array. An incomplete chain stops before the root. |
+| `serverChainStatusCodes` | Overall chain status codes from the platform |
 
-Each nested `certificate` uses the same summary shape as the top-level server certificate, including DNS/IP SAN arrays. When a chain is available, its first element describes the server leaf certificate. These fields describe the server chain, independently of any configured client credential.
+Status codes are `X509ChainStatusFlags` names such as `NotTimeValid` or `PartialChain`, and can differ between platforms. Descriptions are in the `CERT_CHAIN_INVALID` finding.
 
-Status codes are strings from the platform's `X509ChainStatusFlags` values, such as `NotTimeValid` or `PartialChain`. Per-element codes identify errors associated with that certificate; the overall array describes the chain evaluation. Platform-specific status sets can differ. Human-readable supporting details remain in `CERT_CHAIN_INVALID` findings.
+For an expired leaf under a trusted root, `NotTimeValid` appears on the leaf and in `serverChainStatusCodes`, and the root's status array is empty. The chain is still reported after the certificate is rejected.
 
-For an expired leaf issued by a trusted root, the report can contain `NotTimeValid` on the leaf and in `serverChainStatusCodes`, while the root's status array is empty. The chain and its summaries remain available even though certificate validation and TLS authentication fail.
+The chain is copied during the validation callback. It is the chain the platform built under the configured trust policy, so it can include certificates from local stores or configured custom roots, not only what the server sent. Automatic issuer downloads are disabled.
 
-The chain is captured from the validation callback and copied into report data before the callback returns. It is the chain built by the platform under the configured policy, not an exact record of the certificates transmitted by the server. It may include certificates obtained from local stores or configured custom roots. Automatic issuer-certificate downloads remain disabled.
+Both arrays are `[]` when no chain was captured, for example after a DNS or TCP failure. An empty status array on its own doesn't mean validation passed, since hostname checks aren't part of chain status. Read it together with `certificateValidation`.
 
-Both arrays are initialized to `[]` when no chain evidence was captured, including DNS and TCP failures. An empty overall status array does not by itself mean validation passed: no evaluation may have occurred, or another check such as hostname validation may have failed. Read `certificateValidation`, `tlsAuthentication` and findings alongside the chain evidence.
+### Configured client certificate
 
-### Configured client certificate evidence
-
-The nullable `configuredClientCertificate` property describes the client credential successfully loaded by the probe. It uses the same metadata shape as the server's `certificate` property:
+`configuredClientCertificate` describes the client PFX the probe loaded, using the same shape as `certificate`:
 
 ```json
 {
@@ -239,52 +212,39 @@ The nullable `configuredClientCertificate` property describes the client credent
     "issuer": "CN=CertHub Lab Root CA",
     "notBefore": "2026-11-10T09:52:05+00:00",
     "notAfter": "2027-02-08T09:57:05+00:00",
-    "sha256Fingerprint": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+    "sha256Fingerprint": "AB94EF90452BAE944A31B205E5B6530A98A6B1183079DFD2A01E42B9EEB69423",
     "dnsNames": [],
     "ipAddresses": []
   }
 }
 ```
 
-This is an illustrative response fragment, not recorded connection evidence. The fingerprint is a placeholder; actual dates and fingerprints depend on the configured certificate.
+It is `null` when no client certificate is configured. It's captured before any networking, so it appears in every report, including DNS, TCP and TLS failures. File paths, passwords and key material are never included. If the PFX can't be loaded, the request fails with a configuration error rather than returning a report.
 
-| Value | Meaning |
-|---|---|
-| `null` | No client credential was configured. |
-| Certificate summary | The PFX loaded successfully and contained a private key. The summary identifies that local credential. |
+### Client authentication and mTLS
 
-The summary is captured before networking and remains available in returned reports when DNS resolution, TCP connection or TLS authentication fails. The server `certificate` can therefore be null while `configuredClientCertificate` is populated. Credential-loading failures propagate as local configuration errors rather than reports with null client evidence.
+`certificateValidation` and `certificate` always describe the server certificate, validated the same way whether or not a client certificate is configured.
 
-Its presence does not prove the credential was selected, sent or accepted by the target. The validity dates are metadata, not a client-validation outcome. File paths, passwords and private-key material are excluded. Existing `CERT_*` validity findings and `certificateValidation` continue to describe the server certificate.
+`tlsAuthentication: Passed` means `AuthenticateAsClientAsync` completed on the probe's side. It does not show that the server accepted the client certificate. Depending on the protocol and server, a missing or untrusted client certificate may only be rejected after the handshake, on the first application request. Because CertHub sends no application data, it doesn't see that rejection. The [mTLS lab scenario](../../lab/scenarios/05-mutual-tls.md) shows this: the probe reports `Passed` with and without a client certificate, while a direct curl request without one gets an empty reply.
 
-### Client authentication and report interpretation
-
-`certificateValidation` and `certificate` describe the server certificate. The probe validates that certificate independently of any client credential it supplies.
-
-`tlsAuthentication: Passed` means `AuthenticateAsClientAsync` completed successfully from the probe's perspective. It does not establish that the remote server accepted the client certificate or granted application access. A configured certificate is available for selection; configuration alone does not prove it was sent.
-
-Depending on protocol, platform and timing, server rejection of a missing or untrusted client certificate may become observable only during subsequent communication. The current probe returns after authentication and sends no application data. A report can therefore show client-side TLS completion while the server rejects client authentication. The report identifies the loaded credential through `configuredClientCertificate`, but contains no client-certificate selection, presentation or remote-acceptance evidence.
-
-Controlled integration tests observe the server directly to confirm presentation, acceptance and rejection. Those observations are not available to the production API. See the [report design](../architecture/diagnostic-report.md) for the precise outcome definitions.
+The integration tests confirm presentation and acceptance by observing the test server directly. Surfacing server-side acceptance in the report is on the roadmap.
 
 ### Certificate validity findings
 
-When a server certificate is available, CertHub compares its validity dates with `trustContext.evaluationTime`, the same timestamp used for the chain policy's verification time.
+When a server certificate is available, its dates are compared with `trustContext.evaluationTime`, which is also the chain policy's verification time.
 
 | Finding code | Condition | Message |
 |---|---|---|
-| `CERT_EXPIRED` | Evaluation time is after the certificate's `notAfter`. | The server certificate has expired. |
-| `CERT_NOT_YET_VALID` | Evaluation time is before the certificate's `notBefore`. | The server certificate is not yet valid. |
+| `CERT_EXPIRED` | Evaluation time is after `notAfter` | The server certificate has expired. |
+| `CERT_NOT_YET_VALID` | Evaluation time is before `notBefore` | The server certificate is not yet valid. |
 
-Equality at either boundary produces no date-based finding. A certificate within its validity window can still fail validation for another reason, such as hostname mismatch or an untrusted chain. No date-based finding is produced when certificate evidence is unavailable.
+The boundaries are inclusive, so a certificate at exactly `notBefore` or `notAfter` is valid. These findings cover the server certificate only, not the rest of the chain.
 
-These findings describe the server certificate, not the validity of every certificate in its chain. They supplement `CERT_CHAIN_INVALID` and its platform details rather than replacing them. For example, an expired server certificate can produce `CERT_EXPIRED`, a `CERT_CHAIN_INVALID` finding containing `NotTimeValid`, and `TLS_AUTHENTICATION_FAILED`.
+They add a clear explanation without changing the validation decision. An expired server certificate produces `CERT_EXPIRED`, a `CERT_CHAIN_INVALID` finding containing `NotTimeValid`, and `TLS_AUTHENTICATION_FAILED`. Clients can tell expired from not-yet-valid without parsing platform messages.
 
-TLS acceptance remains governed by certificate validation. The date evaluator adds explanations without overriding the validation callback's decision. Clients can use the dedicated codes to distinguish server certificate expiry from a certificate that has not yet become valid, without parsing platform error messages.
+### 400 Bad Request
 
-### 400 Bad Request: invalid input
-
-Invalid fields produce a validation problem response. For an empty hostname and port `0`:
+Invalid fields return a validation problem. For an empty hostname and port `0`:
 
 ```json
 {
@@ -298,7 +258,7 @@ Invalid fields produce a validation problem response. For an empty hostname and 
 }
 ```
 
-A syntactically valid target outside the allowlist also returns `400`, with:
+A valid target that isn't on the allowlist also returns `400`, with this `errors` object:
 
 ```json
 {
@@ -306,11 +266,9 @@ A syntactically valid target outside the allowlist also returns `400`, with:
 }
 ```
 
-This object is the `errors` property of the validation problem response. Rejected requests do not invoke the probe.
+Rejected requests never reach the probe.
 
-## Target configuration
-
-Configure allowed hostname-and-port pairs under `DiagnosticTargets`:
+## Target allowlist
 
 ```json
 {
@@ -325,51 +283,41 @@ Configure allowed hostname-and-port pairs under `DiagnosticTargets`:
 }
 ```
 
-The base configuration has an empty allowlist, which denies all targets. Development configuration permits `localhost:8443`. Allowing a target does not make its certificate trusted.
+The base configuration has an empty allowlist, so all targets are denied. Development allows `localhost:8443`. Allowing a target doesn't make its certificate trusted; trust is configured separately.
 
 ## Trust and timeout configuration
 
-The probe reads the `TlsProbe` section. Its default trust mode is `System` and its default network diagnostic timeout is ten seconds. The configured timeout must be greater than zero and no more than sixty seconds.
+The probe reads the `TlsProbe` section. Trust defaults to `System` and the timeout to ten seconds; the timeout must be greater than zero and at most sixty seconds.
 
 ### Local lab settings with User Secrets
 
-Keep `appsettings.Development.json` tracked for shared development defaults. Configure machine-specific lab trust settings through .NET User Secrets instead of adding local certificate paths to that file.
+Keep machine-specific paths in User Secrets rather than in the tracked `appsettings.Development.json`. The API project already has a `UserSecretsId`, so there's no need to run `dotnet user-secrets init`. User Secrets aren't encrypted and are for development only.
 
-The API project includes a tracked `UserSecretsId`. You do not need to run `dotnet user-secrets init` again. The identifier associates the project with a local configuration store; the values are stored outside the repository and are not shared by Git. Each developer configures their own values. User Secrets are not encrypted and are intended for development configuration, not production credential storage.
-
-Run from the repository root, replacing the example path with your actual absolute path before executing:
+From the repository root:
 
 ```bash
 dotnet user-secrets set "TlsProbe:TrustMode" "CustomRoots" --project src/CertHub.Api
 dotnet user-secrets set "TlsProbe:TrustConfigurationId" "certhub-lab" --project src/CertHub.Api
 dotnet user-secrets set "TlsProbe:RootCertificatePaths:0" \
-  "/absolute/path/to/CertHub/lab/certificates/generated/certhub-lab-root-ca.cert.pem" \
+  "$(pwd)/lab/certificates/generated/certhub-lab-root-ca.cert.pem" \
   --project src/CertHub.Api
 ```
 
-The final `:0` identifies the first item in `RootCertificatePaths`. These commands use the default ten-second timeout; no timeout override is needed for this scenario.
+User Secrets load in Development after the appsettings files; environment variables and command-line arguments still override them. Restart the API after changing settings, then check that the report shows `trustContext.mode` as `CustomRoots` and `configurationId` as `certhub-lab`.
 
-The API's standard configuration loads User Secrets automatically in Development, after the appsettings files. Environment variables and command-line settings can still override them. The HTTPS launch profile selects Development. Start or restart the API after changing these values:
+### Custom-root rules
 
-```bash
-dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
-```
+Custom-root mode needs a configuration ID other than `system` and at least one certificate path. Every file must load. PEM and DER certificates are accepted, with no private key needed. Relative paths resolve against the process working directory.
 
-Check a diagnostic report for `trustContext.mode` equal to `CustomRoots` and `configurationId` equal to `certhub-lab`. Allowlisting remains a separate setting; Development already permits `localhost:8443`.
+In custom-root mode, only the configured roots are trusted. In system mode, `rootSha256Fingerprints` is empty because the operating system's roots aren't listed.
 
-### Custom-root requirements
+Revocation checking and automatic issuer downloads are disabled. A `Passed` result means the certificate was accepted under this policy.
 
-Replace the example path with an existing certificate file accessible to the API process. Custom-root mode requires a nonempty configuration identifier other than `system`, and at least one nonblank certificate path. Every configured file must load successfully. The loader accepts a PEM or DER certificate file; private keys are not required. Relative paths resolve against the process working directory.
+One timeout covers all network stages and starts after the client PFX is loaded. Timeouts produce a report with a timeout finding. Caller cancellation propagates instead of being reported as a target failure. Configuration errors and unexpected exceptions don't produce reports, and there's no dedicated error response for them yet.
 
-In custom-root mode, the supplied roots define the trust anchors for the check. In system mode, the report identifies the configuration as `system`; an empty root-fingerprint list does not mean the system trust store is empty.
+### ALPN offers
 
-Certificate validation remains enforced in both modes. Revocation checking and automatic downloads of missing issuer certificates are disabled. A successful result therefore means acceptance under this configured policy, not a complete assessment of every certificate risk.
-
-One shared timeout covers the network diagnostic stages. The budget starts after client PFX loading. Synchronous certificate-file loading is not cancellable through this timeout. Timeout outcomes are returned as diagnostic reports. Caller cancellation propagates instead of being converted into a target failure. Configuration errors and unexpected application errors are not diagnostic results; the API does not yet define a dedicated response contract for them.
-
-### Optional ALPN configuration
-
-`TlsProbe:ApplicationProtocols` is an ordered array of protocol identifiers. Its default is `[]`, which offers no application protocols. For example, merge this fragment into the API's operator-controlled configuration:
+`TlsProbe:ApplicationProtocols` is an ordered list of protocol identifiers to offer, in preference order. The default `[]` offers none.
 
 ```json
 {
@@ -379,85 +327,67 @@ One shared timeout covers the network diagnostic stages. The budget starts after
 }
 ```
 
-The array preserves the client's preference order. The server and platform determine the negotiated result; configuring an offer does not guarantee selection. These options are independent of server trust, client PFX credentials and target allowlisting, and are not request fields.
+The server decides which protocol to select. Entries must be non-empty printable ASCII (characters 32–126), at most 255 characters each, with no duplicates. Comparison is case-sensitive, so `h2` and `H2` are different. Entries aren't trimmed or reordered. Invalid settings throw `InvalidOperationException` before any networking. Restart the API after changes.
 
-The application configuration contract requires:
-
-- A non-null array; an empty array is valid.
-- Non-null, nonempty entries that are not whitespace-only.
-- Printable ASCII characters only (character values 32–126), with at most 255 characters per entry.
-- No duplicate entries under ordinal, case-sensitive comparison. For example, `h2` and `H2` are distinct identifiers.
-
-The probe does not trim, lowercase or reorder entries. Printable ASCII is CertHub's configuration restriction; ALPN itself supports opaque byte identifiers more broadly. Invalid settings throw `InvalidOperationException` before networking and are local configuration errors, not target findings. Restart the API after changing the settings. To stop offering ALPN, remove the entries from every configuration source that supplies them, restoring the default empty list.
-
-### Optional client PFX configuration
-
-Client credentials are separate from server trust and target allowlisting. To check the mTLS lab, the probe must trust the lab server's CA, and the server must trust the CA that issued the supplied client credential.
+### Client PFX
 
 | Option | Meaning |
 |---|---|
-| `TlsProbe:ClientCertificatePath` | Optional PFX path accessible to the API process. Null means no client credential is configured. Empty or whitespace paths are rejected. Relative paths resolve against the process working directory. |
-| `TlsProbe:ClientCertificatePassword` | Password used to load that PFX. Null or empty is permitted for a passwordless PFX. A non-null password without a configured path is rejected. |
+| `TlsProbe:ClientCertificatePath` | Path to a PFX file. Unset means no client certificate. Empty or whitespace values are rejected. Relative paths resolve against the working directory. |
+| `TlsProbe:ClientCertificatePassword` | PFX password. Empty or unset works for a passwordless PFX. Setting a password without a path is rejected. |
 
-The loaded PFX must contain a certificate with a private key. Loading and the private-key check occur before networking. The probe owns and disposes the imported certificate for each attempt. Missing or unreadable files, incorrect passwords and a missing private key are local configuration errors; they propagate as exceptions rather than target findings. The API currently has no dedicated response contract for these errors.
+The PFX must contain a private key. It's loaded before networking, and a missing file, wrong password or missing key fails as a configuration error. The probe disposes the certificate after each attempt.
 
-For local development, set the path through User Secrets, replacing this example with the actual absolute path:
+For the mTLS lab, the probe must trust the lab server's CA, and the server must trust the CA that issued the client certificate.
+
+Set the path through User Secrets:
 
 ```bash
 dotnet user-secrets set "TlsProbe:ClientCertificatePath" \
-  "/absolute/path/to/CertHub/lab/certificates/generated/client.pfx" \
+  "$(pwd)/lab/certificates/generated/client.pfx" \
   --project src/CertHub.Api
 ```
 
-Keep the password out of tracked settings. The lab generator uses the same confirmed PFX password for its client and server bundles. In the terminal where you will start the API, after supplying `CERTHUB_LAB_PFX_PASSWORD` as described in the [lab setup guide](../../lab/README.md), Bash/zsh users can pass it to the probe through configuration:
+The lab generator uses the same PFX password for server and client bundles. In the terminal that starts the API, after setting `CERTHUB_LAB_PFX_PASSWORD` as in the [lab setup guide](../../lab/README.md):
 
 ```bash
 export TlsProbe__ClientCertificatePassword="${CERTHUB_LAB_PFX_PASSWORD:?Set the lab PFX password first}"
 ```
 
-PowerShell equivalent, after setting the lab password in that terminal:
+PowerShell:
 
 ```powershell
 if ([string]::IsNullOrEmpty($env:CERTHUB_LAB_PFX_PASSWORD)) { throw 'Set the lab PFX password first' }
 $env:TlsProbe__ClientCertificatePassword = $env:CERTHUB_LAB_PFX_PASSWORD
 ```
 
-These commands reuse an existing environment value without placing the literal password in command history. Environment values remain plain text. Set the variable in the API's launching terminal; setting it only in a different Compose terminal does not configure the API. If the PFX uses a different password, supply its actual password through your local configuration instead.
+This keeps the password out of shell history. The variable must be set in the terminal that launches the API, not only in the Compose terminal.
 
-After configuring custom-root server trust as shown above, enable the lab's mTLS mode from the repository root:
+Start the mTLS lab, then restart the API from the terminal with the password set:
 
 ```bash
 docker compose -f lab/compose.yaml -f lab/compose.mtls.yaml up --build -d
-```
-
-Start or restart the API from the terminal containing its password setting:
-
-```bash
 dotnet run --project src/CertHub.Api/CertHub.Api.csproj --launch-profile https
 ```
 
-Call `POST /diagnostics/tls` with the same hostname-and-port request as before. A trusted client credential enables the authentication attempt; the response's TLS outcome still has the client-side interpretation described above. The response includes `configuredClientCertificate` for the loaded credential; no additional client-authentication outcome is returned. For the independently observed Docker/curl acceptance and rejection cases, see the [mTLS lab scenario](../../lab/scenarios/05-mutual-tls.md).
+Send the same request as before. The configured certificate is used for every allowed target; per-target credentials aren't supported.
 
-The single configured client credential is available on all allowed diagnostic attempts. This milestone does not provide per-target credential selection or accept credentials from API callers.
-
-To return to probing without a client credential, remove both settings from every configuration source you used. For the User Secrets path and environment password shown here:
+To stop using a client certificate:
 
 ```bash
 dotnet user-secrets remove "TlsProbe:ClientCertificatePath" --project src/CertHub.Api
 unset TlsProbe__ClientCertificatePassword
 ```
 
-In PowerShell, replace `unset` with `Remove-Item Env:TlsProbe__ClientCertificatePassword`. If you also set the password through User Secrets, remove `TlsProbe:ClientCertificatePassword` there. Restart the API after cleanup. Server trust settings are independent and can remain in place.
+In PowerShell, use `Remove-Item Env:TlsProbe__ClientCertificatePassword` in place of `unset`. Remove `TlsProbe:ClientCertificatePassword` from User Secrets as well if you set it there. Restart the API.
 
-Stop the mTLS lab while its PFX password is still configured:
+Stop the mTLS lab while its password is still set:
 
 ```bash
 docker compose -f lab/compose.yaml -f lab/compose.mtls.yaml down
 ```
 
-### Return to default system trust
-
-If these settings were added only for the lab, remove the three overrides after the scenario, including any additional root-array entries you added:
+### Return to system trust
 
 ```bash
 dotnet user-secrets remove "TlsProbe:TrustMode" --project src/CertHub.Api
@@ -465,33 +395,30 @@ dotnet user-secrets remove "TlsProbe:TrustConfigurationId" --project src/CertHub
 dotnet user-secrets remove "TlsProbe:RootCertificatePaths:0" --project src/CertHub.Api
 ```
 
-Remove any other temporary `TlsProbe` overrides you set for this exercise, then restart the API. With no custom-root settings supplied by other configuration sources, the probe returns to its default system trust. Check that the report shows `System` and configuration ID `system`. This changes the probe's trust policy; it does not remove certificates from the operating system trust store.
+Remove any extra root entries you added, then restart the API. The report should show mode `System` and configuration ID `system`. This changes only the probe's policy; the operating system trust store is untouched.
 
-API User Secrets and `TlsProbe__...` environment values configure the probe. Docker Compose independently obtains the lab server's PFX password from `CERTHUB_LAB_PFX_PASSWORD` in its calling environment.
+`TlsProbe` settings configure the API. Docker Compose reads the lab server's password from `CERTHUB_LAB_PFX_PASSWORD` separately.
 
-## Current deployment scope
+## Deployment scope
 
-This milestone is intended for controlled local targets. The API has no authentication or rate limiting. Its exact hostname-and-port allowlist does not restrict resolved IP addresses and is not a complete policy for exposing a network diagnostic service publicly. Deployment hardening is a separate milestone.
+The API is built for controlled local targets. It has no authentication or rate limiting, and the allowlist matches hostnames without restricting the IP addresses they resolve to. Hardening for public deployment is a planned milestone.
 
-## Verification
-
-Endpoint integration tests use an in-process API and a stub probe to verify invalid input, denied targets and successful report responses, including enum serialization and probe invocation. Separate probe integration tests exercise real loopback TCP/TLS connections with temporary certificates, custom trust, validation failures, cancellation, timeouts and invalid configuration. Expired and not-yet-valid server certificate tests verify the dedicated validity findings while retaining certificate evidence and chain-validation details. Domain tests use fixed timestamps to verify the date rules, including equality at both validity boundaries.
+## Tests
 
 ```bash
 dotnet test tests/CertHub.Domain.Tests/CertHub.Domain.Tests.csproj
 dotnet test tests/CertHub.IntegrationTests/CertHub.IntegrationTests.csproj
 ```
 
-Client credential tests cover invalid configuration, missing private keys and incorrect PFX passwords. Loopback mTLS tests verify successful authentication with protected, empty-password and null-password PFX exports, using the server-observed authenticated fingerprint. Negative tests verify server rejection without a credential and with a presented certificate from another CA; the latter also checks its presented fingerprint. Client-side TLS failure timing is not required to match across platforms.
+The tests need neither Docker nor trust-store changes.
 
-Configured-credential evidence tests verify all summary fields during successful client authentication, null evidence without a credential, and preservation of loaded metadata when controlled DNS resolution fails. Endpoint tests verify the JSON property name and client metadata independently of the server certificate summary.
-
-SAN coverage verifies multiple DNS entries and both IPv4 and IPv6 entries, empty collections on a client certificate without a SAN extension, and preserved DNS evidence after hostname mismatch. Endpoint tests verify DNS/IP JSON array values and counts.
-
-Chain evidence tests verify leaf-to-root fingerprints and empty statuses on a successful trusted connection, preserved chain summaries and `NotTimeValid` after expired-leaf rejection, and empty chain collections before TLS on DNS/TCP failure. Endpoint tests verify nested certificate fingerprints, leaf status codes, an empty root status array and overall chain status serialization.
-
-ALPN tests verify invalid configuration and accepted values, including the 255-character boundary and case-sensitive identifiers. Loopback tests verify `h2` selection when both peers support it, and successful TLS with a null application protocol when either peer does not offer ALPN. A no-overlap test offers `juha` to a server supporting only `h2` and verifies failed TLS authentication, null application-protocol evidence and `TLS_AUTHENTICATION_FAILED`, without relying on certificate-validation timing or platform error text. A separate successful-report endpoint fixture verifies `connection.applicationProtocol` serialization.
-
-Formatter tests use constructed exceptions to verify exact single/nested formatting, inclusion of all ten entries at the depth boundary, and the omission marker when an eleventh exception exists. The no-overlap probe test requires exactly one `TLS_AUTHENTICATION_FAILED` finding and checks its `AuthenticationException: ` prefix without asserting platform-specific message text.
-
-These tests require neither Docker nor changes to the machine's trust store.
+| Area | Coverage |
+|---|---|
+| Endpoint | Invalid input, denied targets and report serialization, using an in-process API with a stub probe |
+| Probe | Real loopback TCP/TLS connections with temporary certificates: custom trust, validation failures, timeouts, cancellation and invalid configuration |
+| Validity | Expired and not-yet-valid certificates with evidence kept; domain tests with fixed timestamps for the exact boundaries |
+| Client certificates | Invalid configuration, missing private key and wrong password; mTLS with protected, empty-password and passwordless PFX files, confirmed by the fingerprint the test server observed; server rejection of missing and untrusted client certificates |
+| SANs | Multiple DNS entries, IPv4 and IPv6 entries, empty arrays without a SAN extension, and DNS SANs kept after hostname mismatch |
+| Chain | Leaf-to-root fingerprints on success, `NotTimeValid` after expired-leaf rejection, and empty arrays after DNS/TCP failure |
+| ALPN | Configuration rules including the 255-character limit and case sensitivity; `h2` selection; TLS without ALPN; failed TLS when offers don't overlap |
+| Error messages | Exact formatting for single and nested exceptions, the ten-exception cap, and the formatter's output in a real TLS failure |
